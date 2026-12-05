@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.1 · 2026-12-06
+
+- **A compacted conversation counts its setup.** After a compaction, and in a compacted conversation forked or resumed, the meter read the conversation alone (20.6k, 2%) until the first reply reported the whole context (131k, 33%): the setup every request carries (108k here) arrived at once, and the turn's growth showed +110k. A compaction's `tokensAfter` and a resumed transcript's last figure are the conversation's alone where they fall below the setup; the setup is now put back, in the meter, the `Compacted … → …` toast and the turn's growth.
+
 ## 0.12.0 · 2026-12-05
 
 - **The quality warning names its limit and where to act**: `Context passed 400.0k, the quality limit: … Compact keeps your decisions; a handoff starts fresh.` It said to press `c` in the pane, which the desktop app keeps closed; Compact is on the strip there.

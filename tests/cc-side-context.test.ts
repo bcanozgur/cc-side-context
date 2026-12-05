@@ -5,7 +5,7 @@ import type { TestBody } from 'claude-code/testing'
 import { EaterIndex, GUARD_TTL, agoOf, bashKey, commandOf, eatersOf, estimate, fitWidth, guardHit, projectSlug, targetOf, titleOf, widthOf } from '../hooks/analysis'
 import { shownEaters } from '../hooks/pane'
 import { unfollowOffset } from '../hooks/pane-web'
-import { autoCompactNote, cacheEndOf, pinOf, windowOf } from '../hooks/register'
+import { autoCompactNote, cacheEndOf, pinOf, setupOf, wholeOf, windowOf } from '../hooks/register'
 
 const PANE = 'side-context'
 const START = { cwd: '/tmp', surface: 'terminal', isInteractive: true } as const
@@ -735,7 +735,8 @@ test('the pane presses compact and shows it running', async ($, on) => {
   expect(JSON.stringify(await pane.drawn())).toContain('Compacting')
   release()
   await clock.settle()
-  expect(toasts).toContain('Compacted 90.0k → 9.0k; decisions and changed files kept')
+  // the 9k it reports is the conversation alone: the 13.7k setup is put back
+  expect(toasts).toContain('Compacted 90.0k → 22.7k; decisions and changed files kept')
   expect(JSON.stringify(await pane.drawn())).not.toContain('Compacting')
 })
 
@@ -1518,4 +1519,48 @@ test('the buffer kept free past auto-compact is painted, named under the lens an
   expect(terminal).toContain('▒')
   expect(terminal).toContain('Buffer')
   expect(terminal).toContain('33.0k')
+})
+
+test('a compacted conversation forked or resumed counts its setup before its first reply', async ($, on) => {
+  // After a compaction the transcript's last figure is the conversation
+  // alone (20.6k); every request also carries the setup, 108k here
+  const b = usage.context.breakdown!
+  const categories = [
+    { name: 'System prompt', tokens: 8_000, color: 'promptBorder', isDeferred: false, kind: 'used' as const },
+    { name: 'System tools', tokens: 50_000, color: 'inactive', isDeferred: false, kind: 'used' as const },
+    { name: 'Memory files', tokens: 50_000, color: 'warning', isDeferred: false, kind: 'used' as const },
+    { name: 'Messages', tokens: 21_000, color: 'claude', isDeferred: false, kind: 'used' as const },
+    { name: 'Free space', tokens: 238_000, color: 'inactive', isDeferred: false, kind: 'free' as const },
+    { name: 'Autocompact buffer', tokens: 33_000, color: 'inactive', isDeferred: false, kind: 'buffer' as const },
+  ]
+  const current: SessionUsage = {
+    ...usage,
+    context: { window: 1_000_000, breakdown: { ...b, categories, totalTokens: 129_000, maxTokens: 400_000, rawMaxTokens: 400_000, autoCompactThreshold: 367_000 } },
+  }
+  const { clock } = engine(on, current)
+  on('classic.SessionStart', () => ({}))
+  await $.session.start(START)
+  await $.command.run(run('on'))
+  await $.classic.SessionStart({ source: 'fork', context_tokens: 20_600, seconds_since_last_response: 60 })
+  await clock.settle()
+  await clock.advance(600)
+
+  const pane = await mount($)
+  let drawn = JSON.stringify(await pane.drawn())
+  // 20.6k + 108k, 32% of the 400k window: not 20.6k, 5%
+  expect(drawn).toContain('128.6k')
+  expect(drawn).toContain(' 32%')
+
+  // the first reply reports 131k: a step of 2.4k, not a jump of 110k
+  await $.turn.start({ text: 'go on', turnId: 'turn' })
+  current.context = { ...current.context, tokens: 131_000, percent: 13 }
+  await step($, 0)
+  await clock.settle()
+  drawn = JSON.stringify(await pane.drawn())
+  expect(drawn).toContain('131.0k')
+  expect(drawn).toContain('+2.4k')
+
+  expect(wholeOf(20_600, 108_000)).toBe(128_600)
+  expect(wholeOf(131_000, 108_000)).toBe(131_000)
+  expect(setupOf(null)).toBe(0)
 })

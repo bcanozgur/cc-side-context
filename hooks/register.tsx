@@ -185,19 +185,44 @@ const scaleOf = (snap: Snapshot): number | undefined => {
 // begun before is of the old one, and is dropped rather than written over the new
 let generation = 0
 
+// What the setup loaded at start takes in a breakdown's rows: every row in
+// use but the conversation. Every request sends it, whatever the conversation
+const setupIn = (rows: readonly { name: string; tokens: number; kind: string }[]): number =>
+  rows.filter(r => r.kind === 'used' && !/^messages/i.test(r.name)).reduce((sum, r) => sum + r.tokens, 0)
+export const setupOf = (snap: Pick<Snapshot, 'rows'> | null): number => (snap ? setupIn(snap.rows) : 0)
+
+// A count of the conversation alone made a count of the context: the setup
+// put back. A compaction's `tokensAfter` is the conversation alone, where its
+// `tokensBefore` is the whole context, and so is a resumed or forked
+// transcript's last figure when it was compacted after its last reply. A
+// whole count is never below the setup every request carries; one below it
+// is the conversation's alone. Without this a compacted conversation read
+// 20.6k, then 131k at its first reply, the setup's 108k all at once
+export const wholeOf = (tokens: number, setup: number): number => (tokens < setup ? tokens + setup : tokens)
+
 const refresh = async ($: EngineInterface, detail: Snapshot['detail']) => {
   const gen = generation
   const usage = await $.session.usage({ breakdown: detail })
   const now = await $.clock.now()
   const { seed } = await read($, live)
   // Until its first response a resumed conversation has no fill of its own:
-  // the transcript's last one stands in, not the estimate
-  const context = usage.context.tokens === undefined && seed !== null ? { ...usage.context, tokens: seed, percent: undefined } : usage.context
+  // the transcript's last one stands in, not the estimate, with the setup
+  // put back where that figure is the conversation's alone
+  const seeded = usage.context.tokens === undefined && seed !== null ? wholeOf(seed, setupIn(usage.context.breakdown?.categories ?? [])) : undefined
+  const context = seeded !== undefined ? { ...usage.context, tokens: seeded, percent: undefined } : usage.context
   const next = toSnapshot(context, detail, now, usage)
   const scale = detail === 'full' ? scaleOf(next) : undefined
   if (gen !== generation) return
   await patch($, l => ({
     ...cacheOf(usage),
+    // A seed made whole replaces itself where the figures took it as it was
+    ...(seeded !== undefined && seed !== null && seeded !== seed
+      ? {
+          seed: seeded,
+          last: l.last === seed ? seeded : l.last,
+          history: l.history[l.history.length - 1] === seed ? [...l.history.slice(0, -1), seeded] : l.history,
+        }
+      : {}),
     snapshot: next,
     stats: { ...l.stats, peak: Math.max(l.stats.peak, next.tokens) },
     // The trend starts from the first reading, not from the first turn after it
@@ -649,7 +674,8 @@ const compact = async ($: EngineInterface) => {
     const result = await $.session.compact({ instructions: preserveOf(messages) })
     if (result.skip !== undefined) $.ui.toast(`Not compacted: ${result.skip}`)
     else {
-      const { tokensBefore: before, tokensAfter: after } = result
+      const before = result.tokensBefore
+      const after = result.tokensAfter === undefined ? undefined : wholeOf(result.tokensAfter, setupOf((await read($, live)).snapshot))
       figures = { before, after }
       await patch($, l => ({ stats: { ...l.stats, compactions: l.stats.compactions + 1 } }))
       await remember($, messages, result.messages)
@@ -956,10 +982,12 @@ export const register: Register = (on, options) => {
     // The pane's own compaction counts itself once it has the figures
     if (e.trigger !== 'precompute' && !e.agentId && result.skip === undefined) {
       if (!isOurs) await patch($, l => ({ stats: { ...l.stats, compactions: l.stats.compactions + 1 } }))
+      const l = await read($, live)
+      const after = result.tokensAfter === undefined ? undefined : wholeOf(result.tokensAfter, setupOf(l.snapshot))
       // Nobody asked for this one: say so, or the meter's fall reads as a fault
-      if (e.trigger === 'auto') $.ui.toast(autoCompactNote(await read($, live), result.tokensBefore, result.tokensAfter, smartCompact), { timeoutMs: 10_000 })
+      if (e.trigger === 'auto') $.ui.toast(autoCompactNote(l, result.tokensBefore, after, smartCompact), { timeoutMs: 10_000 })
       await remember($, e.messages, result.messages).catch(() => undefined)
-      await settle($, result.tokensBefore, result.tokensAfter)
+      await settle($, result.tokensBefore, after)
     }
     return result
     // A failure here must never stop the compaction itself
