@@ -2,7 +2,7 @@
 
 **See what is eating your Claude Code context, and fix it in one key.**
 
-[![Claude Code mod](https://img.shields.io/badge/Claude_Code-mod-d97757)](https://code.claude.com/docs/en/plugins/mods/overview) [![Version](https://img.shields.io/badge/version-0.10.1-2c84db)](CHANGELOG.md) [![License: MIT](https://img.shields.io/badge/license-MIT-3fa877)](LICENSE)
+[![Claude Code mod](https://img.shields.io/badge/Claude_Code-mod-d97757)](https://code.claude.com/docs/en/plugins/mods/overview) [![Version](https://img.shields.io/badge/version-0.11.0-2c84db)](CHANGELOG.md) [![License: MIT](https://img.shields.io/badge/license-MIT-3fa877)](LICENSE)
 
 A [Claude Code](https://claude.com/claude-code) mod with two parts. A live side pane shows which tool outputs fill your context window, when your prompt cache goes cold, and when a long conversation has started to lose track. A one-row strip above the prompt shows the same at a glance. When it is time to act, one key does it: compact while keeping your decisions, hand off to a fresh session, or guard the file that keeps eating your context.
 
@@ -10,7 +10,7 @@ A [Claude Code](https://claude.com/claude-code) mod with two parts. A live side 
 
 - **See which outputs fill the window.** `/context` says "Conversation 320k". The pane says `Read package-lock.json ×3  ~60k  19%`.
 - **Act on it in one key.** `c` compacts with a keep-list, `w` writes a handoff note, `x` stops the same output from coming back.
-- **Know when it costs you.** A prompt-cache countdown, and a quality limit that warns at 250k on a 1M window, long before auto-compact.
+- **Know when it costs you.** A prompt-cache countdown, and a quality limit that warns at 400k on a 1M window, long before auto-compact. The meter spans the window Claude Code actually compacts on: 400k where auto-compact runs on 400k, 1M where it runs on 1M.
 
 Everything runs locally and the code is MIT-licensed. Nothing leaves your machine except the exact counts you ask for ([details](#privacy)).
 
@@ -111,7 +111,7 @@ Set these in `/config` under plugin options, or with `claude plugin configure cc
 
 | Option | Default | |
 | --- | --- | --- |
-| `qualityBudget` | `250000` | Past this many tokens, the pane warns and suggests compacting, if that comes before auto-compact. `0` turns it off. |
+| `qualityBudget` | `400000` | Past this many tokens, the pane warns and suggests compacting, if that comes before auto-compact. On a 400k auto-compact window auto-compact comes first, so no quality limit is drawn. `0` turns it off. |
 | `smartCompact` | `true` | Add the keep-list to every compaction. |
 | `cacheTtl` | `auto` | Cache lifetime for the countdown. `auto` follows Claude Code's own setting (`promptCacheTtl`, `CLAUDE_CODE_PROMPT_CACHE_TTL`, `FORCE_PROMPT_CACHING_5M`, `ENABLE_PROMPT_CACHING_1H`). With none of those set, it uses 1h on a subscription within its limits and 5m on an API key or usage credits. `5m` or `1h` sets it directly. |
 
@@ -120,6 +120,7 @@ Set these in `/config` under plugin options, or with `claude plugin configure cc
 - **Estimate or exact.** After each response, the breakdown refreshes from a free local estimate. An estimate can only raise a question (`?`); only an exact count (`r`, or the grid) flags a row as too large (`*`). Exact counts send token-count requests, as `/context` does.
 - **Biggest outputs** are sized from each tool result's text, so they read `~`: about 4 characters per token for English and code, 2 for accented and non-Latin text, and 1 for CJK and emoji. After an exact count, the sizes are scaled to match it. Results that compaction has already summarized drop off the list.
 - **After `/clear` or `/resume`**, the pane measures the new conversation at once. The cache countdown starts again at the first reply.
+- **The window** is the one Claude Code compacts on, as `/context` measures it: the auto-compact window when it is smaller than the model's (the desktop app's 400k default, `/autocompact`, the `autoCompactWindow` setting, `CLAUDE_CODE_AUTO_COMPACT_WINDOW`), the model's otherwise. The limit pinned on the meter is auto-compact's threshold, or the quality limit when that comes first. An auto-compaction says so in a toast.
 - **The grid** keeps `/context`'s exact count and recounts at most once a minute while it is open.
 - **The cache countdown** starts at the last main-thread response and uses the lifetime from [Claude Code's prompt caching rules](https://code.claude.com/docs/en/prompt-caching). Subagents and compaction keep their own, shorter caches, which the countdown does not follow.
 

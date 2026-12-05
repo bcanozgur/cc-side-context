@@ -17,7 +17,13 @@ export type Snapshot = {
   at: number
   detail: 'summary' | 'full'
   tokens: number
+  // The window the context fills: Claude Code's auto-compact window when it
+  // set one smaller than the model's (the desktop's 400k default,
+  // /autocompact, autoCompactWindow, CLAUDE_CODE_AUTO_COMPACT_WINDOW), the
+  // model's otherwise. `percent` is of this window
   window: number
+  // The model's own window, as the status line gives it
+  modelWindow?: number
   percent: number
   compactAt?: number
   rows: Row[]

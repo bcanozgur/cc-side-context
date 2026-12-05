@@ -1,6 +1,6 @@
 {
   "name": "cc-side-context",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "description": "See what is eating your Claude Code context, live in a side pane, and fix it in one key: top context eaters, prompt-cache countdown, compaction that keeps your decisions, handoff notes",
   "author": { "name": "bcanozgur", "url": "https://github.com/bcanozgur" },
   "homepage": "https://github.com/bcanozgur/cc-side-context",
@@ -12,8 +12,8 @@
     "qualityBudget": {
       "type": "number",
       "title": "Quality budget (tokens)",
-      "description": "Warn and suggest compacting once context passes this many tokens, before auto-compact would. Long conversations tend to lose early details well before a 1M window is full. 0 turns it off.",
-      "default": 250000
+      "description": "Warn and suggest compacting once context passes this many tokens, before auto-compact would. Long conversations tend to lose early details well before a 1M window is full. On a smaller auto-compact window (400k) auto-compact comes first and this limit is not drawn. 0 turns it off.",
+      "default": 400000
     },
     "smartCompact": {
       "type": "boolean",

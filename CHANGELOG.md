@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.0 · 2026-12-05
+
+- **The meter spans the window Claude Code compacts on.** Claude Code 2.1.334 runs auto-compact on a 400k window by default in the desktop app, even for a 1M model, so it compacted near 367k while the meter spanned 1M with no mark there: the context seemed to fall to almost nothing at a third of the bar. The window, its share and the limit pin now come from `/context`'s own figures (the auto-compact window and threshold), whatever set them: the default, `/autocompact`, `autoCompactWindow` or `CLAUDE_CODE_AUTO_COMPACT_WINDOW`. A 1M window still reads 1M.
+- **An auto-compaction says so.** A toast gives where it ran, on which window, and what the conversation came down to.
+- **The quality limit is 400k**, up from 250k. On a 400k auto-compact window auto-compact comes first, so no quality limit is drawn there, on the strip, the pane or the meter. A `qualityBudget` you set yourself is kept.
+
 ## 0.10.1 · 2026-11-24
 
 - **The handoff toast fits on one line.** Pressing `w` says `Handoff saved · /clear, then paste (copied)`; the path and the copied line were cut off. `/side-context handoff` still prints both.

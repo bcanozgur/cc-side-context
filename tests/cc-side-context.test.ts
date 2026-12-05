@@ -5,7 +5,7 @@ import type { TestBody } from 'claude-code/testing'
 import { EaterIndex, GUARD_TTL, agoOf, bashKey, commandOf, eatersOf, estimate, fitWidth, guardHit, projectSlug, targetOf, titleOf, widthOf } from '../hooks/analysis'
 import { shownEaters } from '../hooks/pane'
 import { unfollowOffset } from '../hooks/pane-web'
-import { pinOf } from '../hooks/register'
+import { autoCompactNote, pinOf, windowOf } from '../hooks/register'
 
 const PANE = 'side-context'
 const START = { cwd: '/tmp', surface: 'terminal', isInteractive: true } as const
@@ -536,25 +536,25 @@ test('on a 1M window the bar is the whole window, the quality limit a mark on it
   ]
   const at = (tokens: number): SessionUsage => ({
     ...usage,
-    context: { tokens, window: 1_000_000, percent: Math.round(tokens / 10_000), breakdown: b && { ...b, categories, autoCompactThreshold: 967_000 } },
+    context: { tokens, window: 1_000_000, percent: Math.round(tokens / 10_000), breakdown: b && { ...b, categories, maxTokens: 1_000_000, rawMaxTokens: 1_000_000, autoCompactThreshold: 967_000 } },
   })
-  const current = at(127_900)
+  const current = at(207_900)
   const { clock } = engine(on, current)
   await $.session.start(START)
   await $.command.run(run('on'))
   await clock.settle()
   await $.turn.start({ text: 'Add retries', turnId: 'turn' })
-  current.context = at(132_600).context
+  current.context = at(212_600).context
   await step($, 0)
   await clock.settle()
 
   const drawn = JSON.stringify(await (await mount($)).drawn())
   // the window is the bar's end; past half the quality limit the status says so
   expect(drawn).toContain(' / 1.0M window')
-  expect(drawn).toContain(' 13%')
+  expect(drawn).toContain(' 21%')
   expect(drawn).toContain('● Filling')
-  expect(drawn).toContain('quality limit 250.0k')
-  expect(drawn).toContain('117.4k left')
+  expect(drawn).toContain('quality limit 400.0k')
+  expect(drawn).toContain('187.4k left')
   // every part the key names has a cell, small as it is on this scale
   for (const part of ['setup', 'conversation', 'turn']) expect(drawn).toContain(`["${part}"]`)
   expect(drawn).toContain('+4.7k')
@@ -572,19 +572,19 @@ test('on the page a 1M window fills the whole bar, the quality limit marked on i
     props: { title: 'Context', isFocused: false, bodyColumns: 40, placement: 'dock' } as never,
   })
   const drawn = JSON.stringify(await pane.drawn())
-  expect(drawn).toContain('["26%"]')
-  expect(drawn).toContain('[" of 250k"]')
+  expect(drawn).toContain('["16%"]')
+  expect(drawn).toContain('[" of 400k"]')
   // under it the room left first, then what the session has used
-  expect(drawn).toContain('["186.0k left"]')
-  expect(drawn).toContain('[" before the 250.0k quality limit"]')
+  expect(drawn).toContain('["336.0k left"]')
+  expect(drawn).toContain('[" before the 400.0k quality limit"]')
   expect(drawn).toContain('["64.0k used"]')
-  expect(drawn).toContain('6% of the 1.0M window in use, quality limit marked at 250.0k')
-  // the mark sits a quarter of the way along, on the lens's bar and the page's
-  expect(drawn).toContain('x=\\"88.0\\" width=\\"4\\"')
-  expect(drawn).toContain('"flexGrow":186,"minWidth":0,"height":"100%","backgroundColor":"#80808033"}}')
-  expect(drawn).toContain('{"type":"Box","props":{"width":0,"flexGrow":250,"minWidth":0}},{"type":"Box","props":{"flexShrink":0,"width":0.35')
+  expect(drawn).toContain('6% of the 1.0M window in use, quality limit marked at 400.0k')
+  // the mark sits 40% of the way along, on the lens's bar and the page's
+  expect(drawn).toContain('x=\\"142.0\\" width=\\"4\\"')
+  expect(drawn).toContain('"flexGrow":336,"minWidth":0,"height":"100%","backgroundColor":"#80808033"}}')
+  expect(drawn).toContain('{"type":"Box","props":{"width":0,"flexGrow":400,"minWidth":0}},{"type":"Box","props":{"flexShrink":0,"width":0.35')
   // past the limit the track a shade fainter
-  expect(drawn).toContain('"flexGrow":750,"minWidth":0,"height":"100%","backgroundColor":"#8080801a"')
+  expect(drawn).toContain('"flexGrow":600,"minWidth":0,"height":"100%","backgroundColor":"#8080801a"')
   // a bar a line tall, its height the page's own, not a share of a drawing
   expect(drawn).toContain('"width":"100%","height":1,"overflow":"hidden"')
   // either side of it its scale in the page's own type, read as a number
@@ -659,19 +659,20 @@ const big: SessionUsage = {
     tokens: 300_000,
     window: 1_000_000,
     percent: 30,
-    breakdown: usage.context.breakdown && { ...usage.context.breakdown, autoCompactThreshold: 967_000 },
+    breakdown: usage.context.breakdown && { ...usage.context.breakdown, maxTokens: 1_000_000, rawMaxTokens: 1_000_000, autoCompactThreshold: 967_000 },
   },
 }
 
 test('a 1M window warns at the quality budget, long before auto-compact', async ($, on) => {
-  const { toasts } = engine(on, big)
+  const long: SessionUsage = { ...big, context: { ...big.context, tokens: 450_000, percent: 45 } }
+  const { toasts } = engine(on, long)
   await $.session.start(START)
   await $.command.run(run('on'))
-  for (const tokens of [120_000, 300_000]) {
-    await $.session.measure({ context: { ...big.context, tokens, breakdown: undefined }, rateLimits: big.rateLimits, cost: big.cost, changed: ['context'] })
+  for (const tokens of [120_000, 450_000]) {
+    await $.session.measure({ context: { ...long.context, tokens, breakdown: undefined }, rateLimits: big.rateLimits, cost: big.cost, changed: ['context'] })
   }
 
-  expect(toasts.filter(t => t.includes('Context passed 250.0k')).length).toBe(1)
+  expect(toasts.filter(t => t.includes('Context passed 400.0k')).length).toBe(1)
   const pane = await mount($)
   const drawn = JSON.stringify(await pane.drawn())
   await pane.unmount()
@@ -679,8 +680,8 @@ test('a 1M window warns at the quality budget, long before auto-compact', async 
   // the bar is the whole 1M window; the quality limit is a mark on it, and the
   // line beside the mark says how far past it the context is
   expect(drawn).toContain(' / 1.0M window')
-  expect(drawn).toContain(' 30%')
-  expect(drawn).toContain('quality limit 250.0k')
+  expect(drawn).toContain(' 45%')
+  expect(drawn).toContain('quality limit 400.0k')
   expect(drawn).toContain('50.0k over')
   expect(drawn).toContain('░')
   // the plan's limits are bars at the foot, blue while under half
@@ -695,12 +696,12 @@ test('a 1M window warns at the quality budget, long before auto-compact', async 
 })
 
 test('a /compact from the chat redraws the pane without waiting for a reply', async ($, on) => {
-  const current: SessionUsage = { ...big, context: { ...big.context } }
+  const current: SessionUsage = { ...big, context: { ...big.context, tokens: 350_000, percent: 35 } }
   const { clock } = engine(on, current)
-  on('session.compact', () => ({ messages: [{ role: 'user' as const, text: 'Summary', toolUses: [] }], tokensBefore: 300_000, tokensAfter: 30_000 }))
+  on('session.compact', () => ({ messages: [{ role: 'user' as const, text: 'Summary', toolUses: [] }], tokensBefore: 350_000, tokensAfter: 30_000 }))
   await $.session.start(START)
   await $.command.run(run('on'))
-  await $.session.measure({ context: { ...big.context, breakdown: undefined }, rateLimits: big.rateLimits, cost: big.cost, changed: ['context'] })
+  await $.session.measure({ context: { ...current.context, breakdown: undefined }, rateLimits: big.rateLimits, cost: big.cost, changed: ['context'] })
   const pane = await mount($)
   expect(JSON.stringify(await pane.drawn())).toContain('Time to compact')
 
@@ -708,7 +709,7 @@ test('a /compact from the chat redraws the pane without waiting for a reply', as
   await $.session.compact({ trigger: 'manual', messages: transcript })
   let drawn = JSON.stringify(await pane.drawn())
   expect(drawn).not.toContain('Time to compact')
-  expect(drawn).toContain('220.0k left')
+  expect(drawn).toContain('370.0k left')
 
   // once installed, the fill is unreported until the next response
   current.context = { ...big.context, tokens: undefined, percent: undefined }
@@ -1379,4 +1380,78 @@ test('a slow wheel up from the bottom of the pane lets go of the end', () => {
   expect(unfollowOffset({ ...site, offset: 50, by: 1, origin: person })).toBe(50)
   expect(unfollowOffset({ ...site, offset: 50, by: -1, origin: { kind: 'plugin' } })).toBe(50)
   expect(unfollowOffset({ bodyRows: 20, contentRows: 15, offset: 0, by: -1, origin: person })).toBe(0)
+})
+
+// A 1M model whose auto-compact window is 400k, as the desktop app sets it by
+// default: auto-compact runs near 367k, so that is the window the meter spans
+const compactWindow = (tokens: number): SessionUsage => ({
+  ...big,
+  context: {
+    tokens,
+    window: 1_000_000,
+    percent: Math.round(tokens / 10_000),
+    breakdown: usage.context.breakdown && {
+      ...usage.context.breakdown,
+      totalTokens: tokens,
+      maxTokens: 400_000,
+      rawMaxTokens: 400_000,
+      autocompactSource: 'model-default',
+      autoCompactThreshold: 367_000,
+    },
+  },
+})
+
+test('windowOf takes the auto-compact window when it is smaller than the model', () => {
+  expect(windowOf(1_000_000, 400_000)).toBe(400_000)
+  expect(windowOf(1_000_000, 1_000_000)).toBe(1_000_000)
+  expect(windowOf(1_000_000, undefined)).toBe(1_000_000)
+  expect(windowOf(1_000_000, 0)).toBe(1_000_000)
+  expect(windowOf(200_000, 400_000)).toBe(200_000)
+})
+
+test('on a 400k auto-compact window the bar spans 400k, auto-compact marked, no quality limit', async ($, on) => {
+  const current = compactWindow(300_000)
+  const { toasts, clock } = engine(on, current)
+  await $.session.start(START)
+  await $.command.run(run('on'))
+  await clock.settle()
+  // the status line's percent is of the model's 1M; the pane's is of the 400k
+  for (const tokens of [300_000, 380_000]) {
+    current.context = compactWindow(tokens).context
+    await $.session.measure({ context: { ...current.context, breakdown: undefined }, rateLimits: big.rateLimits, cost: big.cost, changed: ['context'] })
+  }
+  await clock.settle()
+
+  const drawn = JSON.stringify(await (await mount($)).drawn())
+  expect(drawn).toContain(' / 400.0k window')
+  expect(drawn).toContain(' 95%')
+  expect(drawn).toContain('auto-compact 367.0k')
+  expect(drawn).toContain('13.0k over')
+  expect(drawn).not.toContain('quality limit')
+  // the quality limit lies past auto-compact here: nothing to warn of
+  expect(toasts.filter(t => t.includes('Context passed'))).toEqual([])
+
+  const band = JSON.stringify(await (await strip($, 'desktop')).drawn())
+  expect(band).toContain('95% of the 400.0k window in use, limit at 367.0k')
+  expect(band).toContain('["13.0k over 367k"]')
+  expect(band).not.toContain('quality')
+})
+
+test('an auto-compaction says where it ran and on which window', async ($, on) => {
+  const current = compactWindow(366_500)
+  const { toasts, clock } = engine(on, current)
+  on('session.compact', () => ({ messages: [{ role: 'user' as const, text: 'Summary', toolUses: [] }], tokensBefore: 366_500, tokensAfter: 23_400 }))
+  await $.session.start(START)
+  await $.command.run(run('on'))
+  await clock.settle()
+
+  await $.session.compact({ trigger: 'auto', messages: transcript })
+  expect(toasts).toContain('Auto-compacted at 366.5k (400.0k auto-compact window) · now 23.4k · decisions and changed files kept')
+  // a /compact the person typed is no surprise: no toast for it
+  await $.session.compact({ trigger: 'manual', messages: transcript })
+  expect(toasts.filter(t => t.startsWith('Auto-compacted')).length).toBe(1)
+  expect(autoCompactNote({ snapshot: null }, undefined, undefined, false)).toBe('Auto-compacted')
+
+  const stats = (await $.command.run(run('stats'))) as { text: string }
+  expect(stats.text).toContain('/ 400.0k (auto-compact window; model 1.0M)')
 })

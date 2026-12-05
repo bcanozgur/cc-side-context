@@ -45,6 +45,10 @@ const EXACT_EVERY = 60_000
 const RETRY_WINDOW = 10 * 60_000
 // Guards one project keeps; the oldest goes first
 const MAX_GUARDS = 50
+// The quality limit unless the person sets one: where long conversations start
+// losing early details on a 1M window. A window that compacts sooner (400k)
+// leaves it past auto-compact, so it is not drawn there
+export const QUALITY = 400_000
 // Sessions whose compaction memo the store keeps
 const MAX_MEMOS = 30
 // Past sessions the resume list offers
@@ -93,11 +97,21 @@ const filled = (l: Live, context: SessionContextUsage): Partial<Live> => {
   return {
     delta: from === null ? 0 : tokens - from,
     last: from,
-    snapshot: l.snapshot === null ? null : { ...l.snapshot, tokens, percent: context.percent ?? percentOf(tokens, l.snapshot.window) },
+    // Of the snapshot's window, not the status line's percent of the model's:
+    // the two differ once auto-compact runs on a smaller window
+    snapshot: l.snapshot === null ? null : { ...l.snapshot, tokens, percent: percentOf(tokens, l.snapshot.window) },
     stats: { ...l.stats, peak: Math.max(l.stats.peak, tokens) },
     seed: null,
   }
 }
+
+// The window a conversation can fill before Claude Code compacts it: the
+// auto-compact window /context measures against (rawMaxTokens) when it is
+// smaller than the model's. A 1M model on a 400k auto-compact window (the
+// desktop app's default since 2.1.334) compacts near 367k: a meter spanning
+// 1M showed that as a sudden fall at a third of the bar, with no mark at it.
+export const windowOf = (modelWindow: number, compactWindow: number | undefined): number =>
+  compactWindow !== undefined && compactWindow > 0 && (modelWindow <= 0 || compactWindow < modelWindow) ? compactWindow : modelWindow
 
 export const toSnapshot = (
   context: SessionContextUsage,
@@ -107,10 +121,11 @@ export const toSnapshot = (
 ): Snapshot => {
   const b = context.breakdown
   const tokens = context.tokens ?? b?.totalTokens ?? 0
-  const window = context.window
+  const modelWindow = context.window
   const categories = b?.categories ?? []
   const kindOf = new Map(categories.map(c => [c.name, c.kind]))
-  const measuredAgainst = b?.rawMaxTokens ?? window
+  const measuredAgainst = b?.rawMaxTokens ?? modelWindow
+  const window = windowOf(modelWindow, b?.rawMaxTokens)
 
   const grid: Square[][] = (b?.gridRows ?? []).map(row =>
     row.map(sq => {
@@ -134,7 +149,8 @@ export const toSnapshot = (
     detail,
     tokens,
     window,
-    percent: context.percent ?? percentOf(tokens, window),
+    modelWindow,
+    percent: percentOf(tokens, window),
     compactAt: b?.isAutoCompactEnabled ? b.autoCompactThreshold : undefined,
     rows: categories.map(c => ({ name: c.name, tokens: c.tokens, color: c.color, kind: c.kind })),
     memory: top((b?.memoryFiles ?? []).map(f => ({ name: f.path.split(/[\\/]/).slice(-2).join('/'), tokens: f.tokens }))),
@@ -280,6 +296,18 @@ const restart = async ($: EngineInterface, from: Partial<Live> = {}) => {
   await update($, live, () => ({ ...FRESH, ...from }))
   await closePicker($)
   remeasure($)
+}
+
+// The line an auto-compaction leaves: where it ran, on which window, and to
+// what the conversation came down
+export const autoCompactNote = (l: Pick<Live, 'snapshot'>, before: number | undefined, after: number | undefined, kept: boolean): string => {
+  const at = before ?? l.snapshot?.tokens
+  const window = l.snapshot?.window
+  return [
+    `Auto-compacted${at !== undefined ? ` at ${fmt(at)}` : ''}${window !== undefined ? ` (${fmt(window)} auto-compact window)` : ''}`,
+    ...(after !== undefined ? [`now ${fmt(after)}`] : []),
+    ...(kept ? ['decisions and changed files kept'] : []),
+  ].join(' · ')
 }
 
 // What compactions took out of the transcript, kept per session in the store
@@ -570,7 +598,11 @@ const statsOf = async ($: EngineInterface): Promise<string> => {
   const hits = gs.reduce((sum, g) => sum + (g.hits ?? 0), 0)
   return [
     'Session stats',
-    ...(snap ? [`Context      ${fmt(snap.tokens)} / ${fmt(snap.window)}`] : []),
+    ...(snap
+      ? [
+          `Context      ${fmt(snap.tokens)} / ${fmt(snap.window)}${snap.modelWindow !== undefined && snap.window < snap.modelWindow ? ` (auto-compact window; model ${fmt(snap.modelWindow)})` : ''}`,
+        ]
+      : []),
     `Turns        ${turns}${memo.summaries.length > 0 ? ' since the last compaction' : ''}${snap?.cost !== undefined && snap.cost >= 0.01 ? ` · $${snap.cost.toFixed(2)}` : ''}`,
     // The transcript keeps no sizes or cache times, so these count from launch
     `Since launch peak ${fmt(Math.max(l.stats.peak, snap?.tokens ?? 0))} · compactions ${l.stats.compactions} · cache went cold ${l.stats.colds}×`,
@@ -693,7 +725,7 @@ const isDesktop = ($: EngineInterface) =>
     .catch(() => false))
 
 export const register: Register = (on, options) => {
-  const quality = typeof options.qualityBudget === 'number' && options.qualityBudget >= 0 ? options.qualityBudget : 250_000
+  const quality = typeof options.qualityBudget === 'number' && options.qualityBudget >= 0 ? options.qualityBudget : QUALITY
   const smartCompact = options.smartCompact !== false
 
   on('session.start', async ($, e, next) => {
@@ -900,6 +932,8 @@ export const register: Register = (on, options) => {
     // The pane's own compaction counts itself once it has the figures
     if (e.trigger !== 'precompute' && !e.agentId && result.skip === undefined) {
       if (!isOurs) await patch($, l => ({ stats: { ...l.stats, compactions: l.stats.compactions + 1 } }))
+      // Nobody asked for this one: say so, or the meter's fall reads as a fault
+      if (e.trigger === 'auto') $.ui.toast(autoCompactNote(await read($, live), result.tokensBefore, result.tokensAfter, smartCompact), { timeoutMs: 10_000 })
       await remember($, e.messages, result.messages).catch(() => undefined)
       await settle($, result.tokensBefore, result.tokensAfter)
     }
