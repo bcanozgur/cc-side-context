@@ -819,12 +819,12 @@ test('Windows paths are shown short, and a guard matches them whatever their cas
 
 test('an eater needs a hundredth of the budget for a row, so x never guards a hidden one', async () => {
   const eater = (tokens: number) => ({ tool: 'Bash', target: `cmd ${tokens}`, tokens, count: 1, raw: `cmd ${tokens}` })
-  const live = { eaters: [eater(3_000), eater(1_200)], scale: 1, snapshot: { compactAt: 900_000, window: 1_000_000 } }
-  // a 250k budget: 2.5k and up
-  expect(shownEaters(live as never, 250_000).map(e => e.tokens)).toEqual([3_000])
+  const live = { eaters: [eater(4_000), eater(1_200)], scale: 1, snapshot: { compactAt: 967_000, window: 1_000_000 } }
+  // the 400k quality budget: 4k and up
+  expect(shownEaters(live as never, 400_000).map(e => e.tokens)).toEqual([4_000])
   // never under a guard's floor, however small the budget
-  expect(shownEaters({ ...live, snapshot: { compactAt: 50_000, window: 64_000 } } as never, 0).map(e => e.tokens)).toEqual([3_000, 1_200])
-  expect(shownEaters({ ...live, eaters: [eater(800)] } as never, 250_000)).toEqual([])
+  expect(shownEaters({ ...live, snapshot: { compactAt: 50_000, window: 64_000 } } as never, 0).map(e => e.tokens)).toEqual([4_000, 1_200])
+  expect(shownEaters({ ...live, eaters: [eater(800)] } as never, 400_000)).toEqual([])
 })
 
 test('x guards the biggest eater: the next whole read is sent back once', async ($, on) => {

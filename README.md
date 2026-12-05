@@ -57,8 +57,8 @@ The strip sits above the prompt, and **Details** opens the pane beside the chat.
 
 | Section | What it tells you |
 | --- | --- |
-| **Summary** | A verdict (Healthy, Filling up, Time to compact) and how much of the limit is used. Below that: a meter of the whole window with the limit marked on it, the room left, and this session's figures: tokens used, the cache countdown, cost. When something needs doing, the next step with its button. |
-| **In context** | The conversation first, since it is the part that grows. Then what was loaded at the start, under one **Setup** sum: system prompt, tools, MCP, memory files, skills. Each row shows its size and share. Updates after every response, and while a turn runs. A row larger than usual is flagged, with a one-line fix. |
+| **Summary** | A verdict (Healthy, Filling up, Time to compact) and how much of the limit is used. Below that: a meter of the whole window with the limit marked on it and the autocompact buffer at its end, the room left, and this session's figures: tokens used, the cache countdown, cost. When something needs doing, the next step with its button. |
+| **In context** | The conversation first, since it is the part that grows. Then what was loaded at the start, under one **Setup** sum: system prompt, tools, MCP, memory files, skills. Each row shows its size and share. Last, apart, the **Buffer** Claude Code keeps free for auto-compact, which is not in context. Updates after every response, and while a turn runs. A row larger than usual is flagged, with a one-line fix. |
 | **Biggest outputs** | The tool results still in your conversation, biggest first, each with its share. Repeated reads of the same target merge into one row. A shell command is labeled by what it did (`grep hooks/register.tsx`), without the `cd … &&` in front. `▸` marks the row `x` would guard, and `✓` marks one already guarded. |
 | **Plan** | Your 5-hour and 7-day usage as bars at the foot of the pane: blue, orange from 50%, red from 80%. Shown on a subscription, once the first response of the session reports them. |
 | **Show all** | `e` adds the largest memory files, MCP tools and skills, each list drawn from its part of **In context**. |
@@ -113,7 +113,7 @@ Set these in `/config` under plugin options, or with `claude plugin configure cc
 | --- | --- | --- |
 | `qualityBudget` | `400000` | Past this many tokens, the pane warns and suggests compacting, if that comes before auto-compact. On a 400k auto-compact window auto-compact comes first, so no quality limit is drawn. `0` turns it off. |
 | `smartCompact` | `true` | Add the keep-list to every compaction. |
-| `cacheTtl` | `auto` | Cache lifetime for the countdown. `auto` follows Claude Code's own setting (`promptCacheTtl`, `CLAUDE_CODE_PROMPT_CACHE_TTL`, `FORCE_PROMPT_CACHING_5M`, `ENABLE_PROMPT_CACHING_1H`). With none of those set, it uses 1h on a subscription within its limits and 5m on an API key or usage credits. `5m` or `1h` sets it directly. |
+| `cacheTtl` | `auto` | Cache lifetime for the countdown. `auto` follows the expiry Claude Code itself reports (2.1.335 and newer). On an older Claude Code it follows Claude Code's own setting (`promptCacheTtl`, `CLAUDE_CODE_PROMPT_CACHE_TTL`, `FORCE_PROMPT_CACHING_5M`, `ENABLE_PROMPT_CACHING_1H`), and with none of those set it uses 1h on a subscription within its limits and 5m on an API key or usage credits. `5m` or `1h` sets it directly. |
 
 ## How the numbers are made
 

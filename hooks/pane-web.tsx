@@ -298,7 +298,7 @@ const drawMeter = (m: { snap: Snapshot; delta: number; budget: number; W: number
 // there, but it is better not to reach
 const TRACK = { before: '#80808033', past: '#8080801a' } as const
 
-// A figure on the scale, without a trailing .0: 250k, 1M
+// A figure on the scale, without a trailing .0: 400k, 1M
 export const tickOf = (n: number) => fmt(n).replace(/\.0(?=[kM]?$)/, '')
 
 // The desktop tells the engine which row its window starts at, rounded from

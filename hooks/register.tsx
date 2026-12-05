@@ -866,7 +866,7 @@ export const register: Register = (on, options) => {
       if (tokens !== undefined && quality > 0 && quality < limit) {
         const over = tokens >= quality
         if (over && !l.warned.quality) {
-          $.ui.toast(`Context passed ${fmt(quality)}: long conversations start losing early details. Press c in the pane to compact, or w for a handoff.`, {
+          $.ui.toast(`Context passed ${fmt(quality)}, the quality limit: long conversations start losing early details. Compact keeps your decisions; a handoff starts fresh.`, {
             timeoutMs: 10_000,
           })
         }

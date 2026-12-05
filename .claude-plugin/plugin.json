@@ -24,7 +24,7 @@
     "cacheTtl": {
       "type": "string",
       "title": "Prompt cache lifetime",
-      "description": "How long the prompt cache lives, for the countdown. auto follows Claude Code's own promptCacheTtl and cache env vars, and otherwise takes 1h on a subscription within its limits and 5m on an API key or usage credits.",
+      "description": "How long the prompt cache lives, for the countdown. auto follows the expiry Claude Code reports (2.1.335 and newer); on an older Claude Code it follows promptCacheTtl and the cache env vars, and otherwise takes 1h on a subscription within its limits and 5m on an API key or usage credits.",
       "default": "auto",
       "options": ["auto", "5m", "1h"]
     }

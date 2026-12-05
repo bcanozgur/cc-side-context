@@ -2,6 +2,8 @@
 
 ## 0.12.0 · 2026-12-05
 
+- **The quality warning names its limit and where to act**: `Context passed 400.0k, the quality limit: … Compact keeps your decisions; a handoff starts fresh.` It said to press `c` in the pane, which the desktop app keeps closed; Compact is on the strip there.
+- The `cacheTtl` option and the README say `auto` follows the expiry Claude Code reports; the README lists the buffer under Summary and In context.
 - **The auto-compact buffer on the meter.** The room Claude Code keeps free at the window's end, past auto-compact's threshold (33k of a 400k window: 367k to 400k), is painted in a slate of its own on the meter, the strip above the prompt and the terminal bar (`▒`). Under the lens it reads `Autocompact buffer 33.0k · kept free for compaction`.
 - **In context lists the buffer** last, apart from the conversation and setup: `Buffer  kept free for auto-compact  33.0k`, with no share, as it is not in context. Its tip says where auto-compact runs.
 

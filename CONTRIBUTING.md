@@ -31,7 +31,7 @@ claude plugin validate --strict .
 claude plugin test .
 ```
 
-Both run in CI on Linux and macOS.
+Both run in CI on Linux, macOS and Windows.
 
 - **Add a test** for a behaviour you change: `tests/cc-side-context.test.ts` drives the mod through a mocked engine (`engine(on)` at the top), so most changes can be tested without a live session.
 - **Terminal and page.** The pane has two layouts: `hooks/pane.tsx` in counted cells for the terminal, and `hooks/pane-web.tsx` for the desktop app and other surfaces. A change to what the pane shows usually belongs in both.
