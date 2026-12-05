@@ -583,8 +583,9 @@ test('on the page a 1M window fills the whole bar, the quality limit marked on i
   expect(drawn).toContain('x=\\"142.0\\" width=\\"4\\"')
   expect(drawn).toContain('"flexGrow":336,"minWidth":0,"height":"100%","backgroundColor":"#80808033"}}')
   expect(drawn).toContain('{"type":"Box","props":{"width":0,"flexGrow":400,"minWidth":0}},{"type":"Box","props":{"flexShrink":0,"width":0.35')
-  // past the limit the track a shade fainter
-  expect(drawn).toContain('"flexGrow":600,"minWidth":0,"height":"100%","backgroundColor":"#8080801a"')
+  // past the limit the track a shade fainter, then the buffer at the end
+  expect(drawn).toContain('{"type":"Box","props":{"width":0,"flexGrow":33,"minWidth":0,"height":"100%","backgroundColor":"#5f6b7a"}}')
+  expect(drawn).toContain('"flexGrow":567,"minWidth":0,"height":"100%","backgroundColor":"#8080801a"')
   // a bar a line tall, its height the page's own, not a share of a drawing
   expect(drawn).toContain('"width":"100%","height":1,"overflow":"hidden"')
   // either side of it its scale in the page's own type, read as a number
@@ -1283,11 +1284,11 @@ test('on the terminal the strip steps aside for the docked pane, and draws its b
   await $.command.run(run('off'))
   const drawn = JSON.stringify(await band.drawn())
   // the pane's own bar: setup and conversation in their colours, the
-  // auto-compact mark, the track before it and the pale window past it
+  // auto-compact mark, the track before it and the buffer past it
   expect(drawn).toContain('"color":"suggestion"},"children":["█')
   expect(drawn).toContain('"color":"claude"},"children":["█')
   expect(drawn).toContain('┃')
-  expect(drawn).toContain('░')
+  expect(drawn).toContain('"color":"subtle"},"children":["▒')
   expect(drawn).not.toContain('"type":"Svg"')
   expect(drawn).toContain('84.0k of 167.0k · 83.0k left')
   // a quiet button, not the accent bracket
@@ -1486,4 +1487,35 @@ test("the cache countdown follows the expiry the engine reports, not a guess", a
   expect(cacheEndOf({ lastReply: 0, snapshot: null, promptCache: { ttl: '1h', expiresAt: 3_600_000 } }, { cacheTtl: '5m' })).toBe(300_000)
   expect(cacheEndOf({ lastReply: 0, snapshot: null, promptCache: { ttl: '1h' } }, {})).toBe(3_600_000)
   expect(cacheEndOf({ lastReply: null, snapshot: null }, {})).toBeNull()
+})
+
+test('the buffer kept free past auto-compact is painted, named under the lens and listed apart', async ($, on) => {
+  engine(on, compactWindow(255_500))
+  await $.session.start(START)
+  await $.command.run(run('on'))
+  const page = JSON.stringify(
+    await (
+      await $.ui.mount({
+        plugin: 'cc-side-context',
+        surface: 'desktop',
+        component: 'Pane',
+        requestId: PANE,
+        props: { title: 'Context', isFocused: false, bodyColumns: 40, placement: 'dock' } as never,
+      })
+    ).drawn(),
+  )
+  // the last 33k of the 400k bar in the buffer's colour
+  expect(page).toContain('"flexGrow":82.5,"minWidth":0,"height":"100%","backgroundColor":"#5f6b7a"')
+  // the lens names it, and says what it is for
+  expect(page).toContain('font-weight=\\"600\\">Autocompact buffer</tspan>')
+  expect(page).toMatch(/kept free for compaction|· reserved/)
+  // In context lists it last, apart from setup, with no share of the context
+  expect(page).toContain('["Buffer"]')
+  expect(page).toContain('kept free for auto-compact')
+  expect(page).toContain('auto-compact at 367.0k has room to run')
+
+  const terminal = JSON.stringify(await (await mount($)).drawn())
+  expect(terminal).toContain('▒')
+  expect(terminal).toContain('Buffer')
+  expect(terminal).toContain('33.0k')
 })

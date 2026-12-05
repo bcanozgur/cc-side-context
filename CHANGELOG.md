@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.0 · 2026-12-05
+
+- **The auto-compact buffer on the meter.** The room Claude Code keeps free at the window's end, past auto-compact's threshold (33k of a 400k window: 367k to 400k), is painted in a slate of its own on the meter, the strip above the prompt and the terminal bar (`▒`). Under the lens it reads `Autocompact buffer 33.0k · kept free for compaction`.
+- **In context lists the buffer** last, apart from the conversation and setup: `Buffer  kept free for auto-compact  33.0k`, with no share, as it is not in context. Its tip says where auto-compact runs.
+
 ## 0.11.1 · 2026-12-05
 
 - **The cache countdown follows Claude Code's own expiry.** From Claude Code 2.1.335 the engine reports when the main conversation's prompt cache expires; the pane and the cold-cache toast now use it. The lifetime was guessed before, and a desktop session writing a 1h cache showed `cache cold` 13 minutes after its last reply. An older Claude Code keeps the guess; a `cacheTtl` you set still wins.

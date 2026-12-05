@@ -52,6 +52,16 @@ export const PART: Record<string, string> = {
   'Slash commands': '#7b8fa6',
 }
 export const OTHER = '#8c939c'
+
+// The room Claude Code keeps free at the window's end, past auto-compact's
+// threshold, so the compaction itself has space to run: the window less the
+// threshold (400k − 367k), nothing with auto-compact off. It is never in
+// context; the meter paints it, and In context lists it apart
+export const BUFFER = { name: 'Autocompact buffer', color: '#5f6b7a' } as const
+// In the terminal's cells: a denser shade than the pale window past the mark
+export const BUFFER_CELL: { glyph: string; color: Color } = { glyph: '▒', color: 'subtle' }
+export const bufferOf = (snap: Pick<Snapshot, 'compactAt' | 'window'>): number =>
+  snap.compactAt !== undefined && snap.compactAt > 0 && snap.compactAt < snap.window ? snap.window - snap.compactAt : 0
 export const colorOf = (name: string): string => PART[labelOf(name)] ?? OTHER
 
 // The plan's bars, coloured by how much is spent, as QuotaWarmer colours its
@@ -132,10 +142,14 @@ export const barOf = (
   const setupEnd = endOf(setupPart, setupPart, 0)
   const turnStart = endOf(conversationPart, setupPart + conversationPart, setupEnd)
   const filled = endOf(turnPart, snap.tokens, turnStart)
+  // The buffer's cells at the window's end, past what the context fills
+  const buffer = bufferOf(snap)
+  const bufferAt = buffer > 0 ? Math.max(filled, Math.min(cells - 1, cellsOf(snap.window - buffer))) : cells
   const parts = [
     { name: 'setup', color: SETUP_COLOR, cells: setupEnd },
     { name: 'conversation', color: CONVERSATION_COLOR, cells: turnStart - setupEnd },
     { name: 'turn', color: TURN_COLOR, cells: filled - turnStart },
+    { name: 'buffer', color: BUFFER_CELL.color, cells: cells - bufferAt },
   ].filter(p => p.cells > 0)
   // The mark has a cell of its own, never the first or the last, laid over
   // the fill once the context is past it
@@ -148,6 +162,8 @@ export const barOf = (
         ? [mark, o.markColor]
         : i < filled
           ? [glyph, i < setupEnd ? SETUP_COLOR : i < turnStart ? CONVERSATION_COLOR : TURN_COLOR]
+          : i >= bufferAt
+            ? [BUFFER_CELL.glyph, BUFFER_CELL.color]
           : markAt === undefined || i < markAt
             ? [glyph, 'subtle']
             : [pale, 'subtle']
@@ -601,6 +617,8 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
       {setup.length > 0 &&
         line({ mark: '■ ', markColor: SETUP_COLOR, label: 'Setup', detail: 'loaded at start', value: kilo(setupTokens), share: partShare(setupTokens), isShareBold: true })}
       {setup.map((r, i) => row(r, i === setup.length - 1 ? 'last' : 'mid'))}
+      {bufferOf(snap) > 0 &&
+        line({ mark: '▒ ', markColor: BUFFER_CELL.color, label: 'Buffer', detail: 'kept free for auto-compact', value: kilo(bufferOf(snap)), share: '', dim: true })}
     </Box>,
     undefined,
     fmt(inContext),

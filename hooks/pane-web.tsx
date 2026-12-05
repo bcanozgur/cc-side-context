@@ -6,7 +6,9 @@ import {
   type PaneActions,
   type PaneData,
   type Ui,
+  BUFFER,
   budgetOf,
+  bufferOf,
   colorOf,
   isHeavy,
   labelOf,
@@ -129,22 +131,30 @@ const partsOf = (snap: Snapshot, delta: number) => {
     ...(conversation ? [{ name: 'Conversation', tokens: conversation.tokens * ratio - turn, color: colorOf(conversation.name) }] : []),
     ...(conversation && turn > 0 ? [{ name: 'Latest turn', tokens: turn, color: lighter(colorOf(conversation.name)) }] : []),
   ].filter(p => p.tokens > 0)
-  return { parts, span: Math.max(snap.window, snap.tokens, 1) }
+  // The buffer sits at the window's end; where the context has run into it,
+  // the context is drawn over it
+  const span = Math.max(snap.window, snap.tokens, 1)
+  const buffer = bufferOf(snap)
+  return { parts, span, buffer, bufferFrom: Math.max(snap.window - buffer, Math.min(snap.tokens, snap.window)) }
 }
 
 const drawMeter = (m: { snap: Snapshot; delta: number; budget: number; W: number; BH: number; H: number }, lens: MeterLens): string => {
   const { snap, delta, budget, W, BH, H } = m
   const top = (H - BH) / 2
-  const { parts, span } = partsOf(snap, delta)
+  const { parts, span, buffer, bufferFrom } = partsOf(snap, delta)
   const x = (tokens: number) => Math.max(0, Math.min(W, (tokens / span) * W))
   let at = 0
-  const spans = parts.map(p => {
+  const spans: { name: string; tokens: number; color: string; from: number; w: number; isBuffer?: boolean }[] = parts.map(p => {
     const from = at
     at += p.tokens
     // A part of 1k or more is never thinner than a sliver
     return { ...p, from: x(from), w: Math.max(p.tokens >= 1_000 ? 1.5 : 0, x(at) - x(from)) }
   })
+  // The buffer after the parts, so a column over both names the context
+  const bufferSpan = buffer > 0 && bufferFrom < span ? { name: BUFFER.name, tokens: buffer, color: BUFFER.color, from: x(bufferFrom), w: W - x(bufferFrom), isBuffer: true } : undefined
+  if (bufferSpan) spans.push(bufferSpan)
   const rects = spans
+    .filter(p => !p.isBuffer)
     .map(p => `<rect x="${p.from.toFixed(1)}" width="${p.w.toFixed(1)}" height="${BH}" fill="${p.color}"/>`)
     .join('')
   const isMarked = budget < span
@@ -152,6 +162,7 @@ const drawMeter = (m: { snap: Snapshot; delta: number; budget: number; W: number
   const bar =
     `<g id="bar" clip-path="url(#r)"><rect width="${W}" height="${BH}" fill="#80808033"/>` +
     (isMarked ? `<rect x="${mark.toFixed(1)}" width="${(W - mark).toFixed(1)}" height="${BH}" fill="${TRACK.past}"/>` : '') +
+    (bufferSpan ? `<rect x="${bufferSpan.from.toFixed(1)}" width="${bufferSpan.w.toFixed(1)}" height="${BH}" fill="${BUFFER.color}"/>` : '') +
     `${rects}` +
     // The mark is a separator: a dark gap with a light line down its middle,
     // so it reads against any part colour on either side
@@ -183,7 +194,13 @@ const drawMeter = (m: { snap: Snapshot; delta: number; budget: number; W: number
   const partAt = (i: number) => {
     const p = spans[owner[i] ?? -1]
     const px = i * col + col / 2
-    return { name: p?.name ?? 'Free', size: p ? fmt(p.tokens) : fmt(Math.max(0, snap.window - snap.tokens)), color: p?.color ?? '#80808066', isPast: p !== undefined && isMarked && px >= mark }
+    return {
+      name: p?.name ?? 'Free',
+      size: p ? fmt(p.tokens) : fmt(Math.max(0, snap.window - buffer - snap.tokens)),
+      color: p?.color ?? '#80808066',
+      isPast: p !== undefined && !p.isBuffer && isMarked && px >= mark,
+      isBuffer: p?.isBuffer === true,
+    }
   }
 
   const LW = Math.min(lens.width, W)
@@ -206,8 +223,8 @@ const drawMeter = (m: { snap: Snapshot; delta: number; budget: number; W: number
     const p = partAt(i)
     const room = Math.max(W - lensAt - gap, lensAt - gap)
     const forms = [
-      { size: true, note: p.isPast ? '  · over the limit' : '' },
-      { size: true, note: p.isPast ? '  · over' : '' },
+      { size: true, note: p.isPast ? '  · over the limit' : p.isBuffer ? '  · kept free for compaction' : '' },
+      { size: true, note: p.isPast ? '  · over' : p.isBuffer ? '  · reserved' : '' },
       { size: true, note: '' },
       { size: false, note: '' },
     ]
@@ -230,7 +247,7 @@ const drawMeter = (m: { snap: Snapshot; delta: number; budget: number; W: number
           `<text x="18" y="${LH / 2 + 3.5}" fill="#f5f5f7" font-size="10" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif" xml:space="preserve">` +
           `<tspan font-weight="600">${p.name}</tspan>` +
           (form.size ? (isRed ? `<tspan fill="#ff8a80">  ${p.size}</tspan>` : `<tspan fill-opacity=".72">  ${p.size}</tspan>`) : '') +
-          (form.note ? `<tspan fill="#ff8a80">${form.note}</tspan>` : '') +
+          (form.note ? `<tspan ${p.isBuffer ? 'fill-opacity=".72"' : 'fill="#ff8a80"'}>${form.note}</tspan>` : '') +
           `</text></g>`,
       )
     }
@@ -317,19 +334,22 @@ export const meterBox = (
   const Svg = 'Svg' in ui ? ui.Svg : undefined
   if (!Svg) return undefined
   const { snap, budget, W, BH, H } = m
-  const { parts, span } = partsOf(snap, m.delta)
+  const { parts, span, buffer, bufferFrom } = partsOf(snap, m.delta)
   const isMarked = budget < span
   const cut = isMarked ? budget : span
   // Lengths share the row as flex weights: the page takes a percentage only
   // in whole numbers, too coarse for a sliver
   const weight = (tokens: number) => +((Math.max(0, tokens) / span) * 1000).toFixed(3)
 
-  type Piece = { from: number; to: number; color: string; isPart: boolean }
+  type Piece = { from: number; to: number; color: string; isPart: boolean; isTrack?: boolean }
   let at = 0
   const pieces: Piece[] = parts.map(p => ({ from: at, to: (at += p.tokens), color: p.color, isPart: true }))
-  if (at < span) pieces.push({ from: at, to: span, color: TRACK.before, isPart: false })
+  // The free track up to the buffer, then the buffer to the window's end
+  const trackEnd = buffer > 0 ? Math.max(at, bufferFrom) : span
+  if (at < trackEnd) pieces.push({ from: at, to: trackEnd, color: TRACK.before, isPart: false, isTrack: true })
+  if (buffer > 0 && trackEnd < span) pieces.push({ from: trackEnd, to: span, color: BUFFER.color, isPart: false })
   const before = pieces.filter(p => p.from < cut).map(p => ({ ...p, to: Math.min(p.to, cut) }))
-  const past = pieces.filter(p => p.to > cut).map(p => ({ ...p, from: Math.max(p.from, cut), color: p.isPart ? p.color : TRACK.past }))
+  const past = pieces.filter(p => p.to > cut).map(p => ({ ...p, from: Math.max(p.from, cut), color: p.isTrack ? TRACK.past : p.color }))
   // A part of 1k or more is never thinner than a sliver
   const piece = (p: Piece) => (
     <Box width={0} flexGrow={weight(p.to - p.from)} minWidth={p.isPart && p.to - p.from >= 1_000 ? 0.2 : 0} height="100%" backgroundColor={p.color} />
@@ -404,6 +424,8 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
   const setup = inUse.filter(r => r !== conversation).sort((a, b) => b.tokens - a.tokens)
   const setupTokens = setup.reduce((sum, r) => sum + r.tokens, 0)
   const total = inUse.reduce((sum, r) => sum + r.tokens, 0)
+  // The room kept free past auto-compact, listed apart from what is in context
+  const buffer = bufferOf(snap)
   // Only the exact count may say a row is too large
   const isLarge = (r: Row) => isExact && isHeavy(r, snap, d.quality)
 
@@ -733,6 +755,17 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
         true,
         true,
       )}
+      {buffer > 0 &&
+        row({
+          key: 'row-buffer',
+          mark: { colors: [BUFFER.color] },
+          label: 'Buffer',
+          detail: 'kept free for auto-compact',
+          value: fmt(buffer),
+          // Not in context, so no share of it
+          share: '',
+          tip: `Claude Code keeps the window's last ${fmt(buffer)} free, so auto-compact at ${fmt(snap.window - buffer)} has room to run`,
+        })}
     </Box>,
   )
 
