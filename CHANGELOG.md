@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.1 · 2026-12-05
+
+- **The cache countdown follows Claude Code's own expiry.** From Claude Code 2.1.335 the engine reports when the main conversation's prompt cache expires; the pane and the cold-cache toast now use it. The lifetime was guessed before, and a desktop session writing a 1h cache showed `cache cold` 13 minutes after its last reply. An older Claude Code keeps the guess; a `cacheTtl` you set still wins.
+
 ## 0.11.0 · 2026-12-05
 
 - **The meter spans the window Claude Code compacts on.** Claude Code 2.1.334 runs auto-compact on a 400k window by default in the desktop app, even for a 1M model, so it compacted near 367k while the meter spanned 1M with no mark there: the context seemed to fall to almost nothing at a third of the bar. The window, its share and the limit pin now come from `/context`'s own figures (the auto-compact window and threshold), whatever set them: the default, `/autocompact`, `autoCompactWindow` or `CLAUDE_CODE_AUTO_COMPACT_WINDOW`. A 1M window still reads 1M.

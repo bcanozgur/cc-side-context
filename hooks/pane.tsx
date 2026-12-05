@@ -177,8 +177,8 @@ export type PaneData = {
   // The rows any surface gives the body, so the web pane keeps its footer at the bottom
   bodyRows?: number
   quality: number
-  // How long the prompt cache lives, in ms
-  ttl: number
+  // When the prompt cache goes cold, or null before anything was cached
+  cacheEnd: number | null
   // Whether a turn of the main thread is running, so the meter holds still
   isRunning?: boolean
 }
@@ -335,11 +335,11 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
 
   // Every message sends the whole conversation again: cheap while the prompt
   // cache holds it, paid in full once it lapses
-  const replied = d.live.lastReply
-  const left = replied === null ? 0 : replied + d.ttl - d.now
-  const isCold = replied !== null && left <= 0
+  const end = d.cacheEnd
+  const left = end === null ? 0 : end - d.now
+  const isCold = end !== null && left <= 0
   const meter = [
-    ...(replied === null ? [] : [isCold ? 'cache cold' : `cache ${Math.max(1, Math.ceil(left / 60_000))}m`]),
+    ...(end === null ? [] : [isCold ? 'cache cold' : `cache ${Math.max(1, Math.ceil(left / 60_000))}m`]),
     ...(snap.cost !== undefined && snap.cost >= 0.01 ? [`$${snap.cost.toFixed(2)}`] : []),
     ...(snap.compactAt === undefined ? ['auto-compact off'] : []),
   ]

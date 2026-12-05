@@ -622,15 +622,15 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
   )
 
   const room = budget - snap.tokens
-  const replied = d.live.lastReply
-  const left = replied === null ? 0 : replied + d.ttl - d.now
-  const isCold = replied !== null && left <= 0
+  const end = d.cacheEnd
+  const left = end === null ? 0 : end - d.now
+  const isCold = end !== null && left <= 0
   // Under the meter, this session's figures; the plan's, which are the
   // account's and not this conversation's, sit at the foot
   const session = [
     `${fmt(snap.tokens)} used`,
     ...(d.live.delta > 0 ? [`+${fmt(d.live.delta)} this turn`] : []),
-    ...(replied === null ? [] : [isCold ? 'cache cold' : `cache ${Math.max(1, Math.ceil(left / 60_000))}m`]),
+    ...(end === null ? [] : [isCold ? 'cache cold' : `cache ${Math.max(1, Math.ceil(left / 60_000))}m`]),
     ...(snap.cost !== undefined && snap.cost >= 0.01 ? [`$${snap.cost.toFixed(2)}`] : []),
   ]
 

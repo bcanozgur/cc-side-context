@@ -197,6 +197,7 @@ const refresh = async ($: EngineInterface, detail: Snapshot['detail']) => {
   const scale = detail === 'full' ? scaleOf(next) : undefined
   if (gen !== generation) return
   await patch($, l => ({
+    ...cacheOf(usage),
     snapshot: next,
     stats: { ...l.stats, peak: Math.max(l.stats.peak, next.tokens) },
     // The trend starts from the first reading, not from the first turn after it
@@ -259,10 +260,10 @@ const readSoon = async ($: EngineInterface, eaters = true) => {
 // end, so a turn of many tool calls would hold the opening figures until
 // then. The fill and the cache clock move now, the rest is read behind.
 const stepped = async ($: EngineInterface) => {
-  const { context } = await $.session.usage()
+  const usage = await $.session.usage()
   const at = await $.clock.now()
   // Each request rewrites the cache, so a long turn never lets it go cold
-  await patch($, l => ({ ...filled(l, context), lastReply: at, warned: { ...l.warned, cold: false } }))
+  await patch($, l => ({ ...filled(l, usage.context), ...cacheOf(usage), lastReply: at, warned: { ...l.warned, cold: false } }))
   // The grid keeps /context's own count, recounted at most once a minute
   const open = await isOpen($)
   if (open && !(await read($, storage))) await readSoon($)
@@ -495,6 +496,27 @@ const ttlOf = (options: PluginOptions, snap: Snapshot | null): number => {
   return snap && snap.limits.length > 0 && !isOverPlan(snap) ? TTL_MS['1h'] : TTL_MS['5m']
 }
 
+// When the prompt cache goes cold. The engine says so itself from 2.1.335
+// (the lifetime its last write was actually given); before that it is worked
+// out from the last reply. The guess can be wrong: a desktop session writing
+// a 1h cache read as cold 13 minutes after its last reply. The plugin's own
+// cacheTtl option still wins
+export const cacheEndOf = (l: Pick<Live, 'lastReply' | 'promptCache' | 'snapshot'>, options: PluginOptions): number | null => {
+  const pinned = ttlWord(options.cacheTtl)
+  if (!pinned && l.promptCache?.expiresAt !== undefined) return l.promptCache.expiresAt
+  if (l.lastReply === null) return null
+  return l.lastReply + (pinned ? TTL_MS[pinned] : l.promptCache ? TTL_MS[l.promptCache.ttl] : ttlOf(options, l.snapshot))
+}
+
+// The engine's reading of the prompt cache, where it gives one. Read by its
+// shape: an engine before 2.1.335 has no such field, nor its type
+const cacheOf = (usage: object): Partial<Live> => {
+  const c = (usage as { promptCache?: { expiresAt?: unknown; ttl?: unknown } }).promptCache
+  const ttl = ttlWord(c?.ttl)
+  if (!c || !ttl) return {}
+  return { promptCache: { ...(typeof c.expiresAt === 'number' ? { expiresAt: c.expiresAt } : {}), ttl } }
+}
+
 // Guards last across sessions, one list a project
 const guardKey = async ($: EngineInterface) => `guards:${await $.session.cwd().catch(() => '')}`
 
@@ -694,7 +716,8 @@ const onTick = async ($: EngineInterface, options: PluginOptions) => {
   }
   const at = l.lastReply
   if (at === null || snap.tokens < COLD_FLOOR) return
-  if (now - at < ttlOf(options, snap) || l.warned.cold) return
+  const end = cacheEndOf(l, options)
+  if (end === null || now < end || l.warned.cold) return
   await patch($, x => ({ warned: { ...x.warned, cold: true }, stats: { ...x.stats, colds: x.stats.colds + 1 } }))
   $.ui.toast(`Prompt cache expired: your next message re-sends ${fmt(snap.tokens)} tokens uncached. A handoff and /clear is cheaper.`, {
     timeoutMs: 10_000,
@@ -850,6 +873,7 @@ export const register: Register = (on, options) => {
         if (over !== l.warned.quality) await patch($, x => ({ warned: { ...x.warned, quality: over } }))
       }
     }
+    if ((e.changed as readonly string[]).includes('promptCache')) await patch($, () => cacheOf(e))
     if (e.changed.includes('rateLimits') || e.changed.includes('cost')) {
       await patch($, l => ({
         snapshot:
@@ -1016,7 +1040,7 @@ export const register: Register = (on, options) => {
       // The page's room, whatever the placement: its footer stands on it
       bodyRows: e.props.scroll?.bodyRows,
       quality,
-      ttl: ttlOf(options, l.snapshot),
+      cacheEnd: cacheEndOf(l, options),
       isRunning,
     }
     // Started once every read is in, so the figures it writes redraw the pane

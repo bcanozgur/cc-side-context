@@ -81,6 +81,10 @@ export type Live = {
   // Whether nobody has typed anything in this conversation yet; null until
   // the transcript has been read. Only a fresh conversation offers a resume.
   fresh: boolean | null
+  // The main conversation's prompt cache as the engine reports it (2.1.335
+  // and newer): when it expires and for how long a request keeps it. Absent
+  // on an engine that does not say, where the countdown is worked out
+  promptCache?: { expiresAt?: number; ttl: '5m' | '1h' }
   // A resumed conversation's fill as its transcript last reported it: the
   // engine has none until the first response, and its estimate may be taken
   // before the conversation is in place. Dropped once a response reports one.

@@ -5,7 +5,7 @@ import type { TestBody } from 'claude-code/testing'
 import { EaterIndex, GUARD_TTL, agoOf, bashKey, commandOf, eatersOf, estimate, fitWidth, guardHit, projectSlug, targetOf, titleOf, widthOf } from '../hooks/analysis'
 import { shownEaters } from '../hooks/pane'
 import { unfollowOffset } from '../hooks/pane-web'
-import { autoCompactNote, pinOf, windowOf } from '../hooks/register'
+import { autoCompactNote, cacheEndOf, pinOf, windowOf } from '../hooks/register'
 
 const PANE = 'side-context'
 const START = { cwd: '/tmp', surface: 'terminal', isInteractive: true } as const
@@ -1454,4 +1454,36 @@ test('an auto-compaction says where it ran and on which window', async ($, on) =
 
   const stats = (await $.command.run(run('stats'))) as { text: string }
   expect(stats.text).toContain('/ 400.0k (auto-compact window; model 1.0M)')
+})
+
+test("the cache countdown follows the expiry the engine reports, not a guess", async ($, on) => {
+  // No rate limits reported: the guess would be five minutes. The engine
+  // says its last write was given an hour
+  const current = { ...usage, promptCache: { isWarm: true, ttl: '1h', expiresAt: 1_000_000 + 60 * 60_000 } } as SessionUsage
+  const { toasts, clock } = engine(on, current)
+  await $.session.start(START)
+  await $.command.run(run('on'))
+  await $.turn.complete(turn)
+  await clock.settle()
+
+  const pane = await mount($)
+  expect(JSON.stringify(await pane.drawn())).toContain('cache 60m')
+  // 13 minutes on, as in the desktop session that read cold
+  await clock.advance(13 * 60_000)
+  expect(JSON.stringify(await pane.drawn())).toContain('cache 47m')
+  expect(toasts.filter(t => t.includes('Prompt cache expired'))).toEqual([])
+
+  // a new reading moves the expiry, as each request does
+  await $.session.measure({ context: usage.context, rateLimits: [], promptCache: { isWarm: true, ttl: '1h', expiresAt: 1_000_000 + 90 * 60_000 }, changed: ['promptCache'] } as never)
+  await clock.advance(50 * 60_000)
+  expect(toasts.filter(t => t.includes('Prompt cache expired'))).toEqual([])
+  expect(JSON.stringify(await pane.drawn())).toContain('cache 27m')
+  await clock.advance(30 * 60_000)
+  expect(JSON.stringify(await pane.drawn())).toContain('cache cold')
+  expect(toasts.filter(t => t.includes('Prompt cache expired')).length).toBe(1)
+
+  // the plugin's own option still wins
+  expect(cacheEndOf({ lastReply: 0, snapshot: null, promptCache: { ttl: '1h', expiresAt: 3_600_000 } }, { cacheTtl: '5m' })).toBe(300_000)
+  expect(cacheEndOf({ lastReply: 0, snapshot: null, promptCache: { ttl: '1h' } }, {})).toBe(3_600_000)
+  expect(cacheEndOf({ lastReply: null, snapshot: null }, {})).toBeNull()
 })
