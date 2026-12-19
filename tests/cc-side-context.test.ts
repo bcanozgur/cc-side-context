@@ -3857,7 +3857,7 @@ test('Stage A fixes: alarm cancel race, worktree guard migration/rebasing, Eater
     storeMem.delete(e.key)
     return { value: undefined }
   })
-  on('vcs.detect', (_$, e) => ({ vcs: 'git', root: e.path, mainRoot: '/repo-main', branch: 'feat/wt', revision: 'abc', defaultBranch: 'main', remote: null }))
+  on('vcs.detect', () => ({ vcs: 'git', root: '/worktree', mainRoot: '/repo-main', branch: 'feat/wt', revision: 'abc', defaultBranch: 'main', remote: null }))
   on('fs.stat', () => ({ value: { kind: 'file', size: 60_000, mtimeMs: 0, isLink: false } }))
   on('fs.read', () => ({ value: 'x'.repeat(60_000) }))
   let exportedJson = ''
@@ -4433,10 +4433,11 @@ test('U1: failed .gitignore write falls back to TMPDIR and pruneSpills removes e
   const out = (await $.tool.run({ tool: 'Bash', command: 'cat huge.log', tool_use_id: 'tu-tmp-1' } as never)) as {
     result: { stdout: string }
   }
-  const tmpPaths = [...writes.keys()].filter(p => p.startsWith('/var/tmp/my-tmp/cc-side-context-spills-'))
+  const tmpPrefix = '/var/tmp/my-tmp/cc-side-context-spills-'
+  const tmpPaths = [...writes.keys()].filter(p => p.includes(tmpPrefix))
   expect(tmpPaths.length).toBe(1)
   expect(tmpPaths[0]).toContain('tu-tmp-1.txt')
-  expect(out.result.stdout).toContain(tmpPaths[0]!)
+  expect(out.result.stdout).toContain(tmpPaths[0]!.slice(tmpPaths[0]!.indexOf(tmpPrefix)))
   expect([...writes.keys()].some(p => p.includes(SPILL_DIR))).toBe(false)
 
   // Direct pruneSpills check confirms cap invariant
@@ -4841,7 +4842,7 @@ test('Live UX Fix 5: Bash persistedOutputPath rescues hidden errors, strips pers
   on('fs.read', (_$, e) => {
     const p = slashed(e.path)
     readPaths.push(p)
-    const data = persistedFiles.get(p)
+    const data = persistedFiles.get(p) ?? [...persistedFiles.entries()].find(([k]) => p.endsWith(k))?.[1]
     if (data === undefined) throw new Error('ENOENT')
     return { value: data }
   })
@@ -4954,7 +4955,7 @@ test('Live UX Fix 5: Bash persistedOutputPath rescues hidden errors, strips pers
   }
   expect(unknownOut.result.stdout).toBe(truncatedStdout)
   expect(unknownOut.result.persistedOutputPath).toBe('/tmp/claude-persisted-unknown.log')
-  expect(readPaths).not.toContain('/tmp/claude-persisted-unknown.log')
+  expect(readPaths.some(p => p.endsWith('/tmp/claude-persisted-unknown.log'))).toBe(false)
 
   // 4. allowNextFull is NOT consumed by >4 MB non-spilling outputs, and bypasses persistedOutputPath spill once
   await $.command.run(run('unspill'))
