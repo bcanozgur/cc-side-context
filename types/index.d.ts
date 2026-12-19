@@ -44,15 +44,35 @@ export type Snapshot = {
 // the same call repeated (`count` times), such as one file read again
 export type Eater = { tool: string; target: string; tokens: number; count: number; raw?: string }
 
+export type GuardTool = 'Read' | 'Bash' | 'Grep' | 'WebFetch' | `mcp__${string}__${string}`
+
 // A call the model is asked to narrow next time: a Read of `key` without a
-// range, or the Bash command `key` without its output trimmed
+// range, a Bash command `key` without its output trimmed, a Grep without a
+// limit, a WebFetch by host, or a heavy MCP tool call.
 // `at` when it was set, `lastHit` when it last sent a call back, `hits` how
-// often: a guard idle for 30 days is dropped
-export type Guard = { tool: 'Read' | 'Bash'; key: string; label: string; tokens: number; at?: number; lastHit?: number; hits?: number }
+// often: a local guard idle for 30 days is dropped; a repo guard stays live.
+export type Guard = {
+  tool: GuardTool
+  key: string
+  label: string
+  tokens: number
+  at?: number
+  lastHit?: number
+  hits?: number
+  source?: 'local' | 'repo'
+}
 
 // What compactions took out of the transcript: the person's first request,
 // and the openings of the summaries they wrote (which read as user messages)
 export type Memo = { goal?: string; summaries: string[] }
+
+// The working copy as the engine reports it, for a handoff note and keep-list
+export type VcsContext = {
+  branch?: string | null
+  revision?: string | null
+  changes: readonly { path: string; state: string }[]
+  diffSummary?: string
+}
 
 // Running figures for /side-context stats, counted from launch: the
 // transcript keeps no sizes or cache times
@@ -113,6 +133,9 @@ export type Recent = { id: string; title: string; at: number }
 // The resume list: closed, being read, or showing what it found
 export type Picker = { state: 'closed' } | { state: 'loading' } | { state: 'open'; sessions: Recent[] }
 
+// Pending inline confirmation shown inside the pane after saving a handoff note
+export type HandoffConfirm = { path: string; resume: string; isTemp: boolean }
+
 declare module 'claude-code' {
   interface PluginState {
     'cc-side-context': {
@@ -124,9 +147,15 @@ declare module 'claude-code' {
       compacting: boolean
       // This project's guards, mirrored from the store so the pane redraws
       guards: Guard[]
+      // Which unguarded guardable eater row the pane's ▸ mark targets
+      guardTargetIdx: number
       picker: Picker
+      // Pending inline handoff rotation confirmation inside the pane
+      handoffConfirm: HandoffConfirm | null
       // Whether the pane is open, for the strip above the prompt
       paneOpen: boolean
+      // Cumulative estimated tokens saved (spilled outputs + avoided cache rewrites)
+      savedTokens: number
     }
   }
 }

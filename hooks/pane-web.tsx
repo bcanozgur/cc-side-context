@@ -7,19 +7,13 @@ import {
   type PaneData,
   type Ui,
   BUFFER,
-  budgetOf,
-  bufferOf,
   colorOf,
-  isHeavy,
   labelOf,
-  nextGuard,
   ruleOf,
-  scaled,
-  shownEaters,
-  statusOf,
   top,
   usageColor,
 } from './pane'
+import { type NextStep, bufferOf, derivePaneView, formatResetIn, formatRunwayText, isHeavy, sparklineSvg, sparklineText } from './viewmodel'
 
 // The pane as the desktop app, the editor and the phone draw it: HTML in a
 // proportional font, laid out by the page rather than in counted cells.
@@ -342,11 +336,12 @@ const spacerOf = (W: number, H: number) => `<svg xmlns="http://www.w3.org/2000/s
 // window, read as a number line; the mark says where the limit is.
 export const meterBox = (
   ui: Ui,
-  m: Parameters<typeof meterSource>[0] & { slot: 'pane' | 'strip'; isFull: boolean; alt: string; turn: { isRunning: boolean; now: number } },
+  m: Parameters<typeof meterSource>[0] & { slot: 'pane' | 'strip'; isFull: boolean; alt: string; showTicks?: boolean; turn: { isRunning: boolean; now: number } },
 ) => {
   const { Box, Text } = ui
   const Svg = 'Svg' in ui ? ui.Svg : undefined
   if (!Svg) return undefined
+  const showTicks = m.showTicks !== false
   const { snap, budget, W, BH, H } = m
   const { parts, span, buffer, bufferFrom } = partsOf(snap, m.delta)
   const isMarked = budget < span
@@ -390,8 +385,8 @@ export const meterBox = (
 
   return (
     <Box width={m.isFull ? '100%' : undefined} flexShrink={0} alignItems="center">
-      {figure('0')}
-      <Box flexGrow={m.isFull ? 1 : 0} flexShrink={m.isFull ? 1 : 0} minWidth={0} marginX={1} hover={{ scope, backgroundColor: '#00000000' }}>
+      {showTicks && figure('0')}
+      <Box flexGrow={m.isFull ? 1 : 0} flexShrink={m.isFull ? 1 : 0} minWidth={0} marginX={showTicks ? 1 : 0} hover={{ scope, backgroundColor: '#00000000' }}>
         <Svg source={spacerOf(W, H)} alt={m.alt} width={W} height={H} />
         <Box position="absolute" top={0} bottom={0} left={0} right={0} alignItems="center">
           <Box width="100%" height={BH / 20} overflow="hidden" borderStyle="round" borderColor="#00000000" padding={0}>
@@ -404,7 +399,7 @@ export const meterBox = (
           <Svg source={lens} alt={m.alt} width={W} height={H} isInteractive />
         </Box>
       </Box>
-      {figure(tickOf(snap.window))}
+      {showTicks && figure(tickOf(snap.window))}
     </Box>
   )
 }
@@ -425,29 +420,14 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
     )
   }
 
-  const isExact = snap.detail === 'full'
-  const budget = budgetOf(snap, d.quality)
-  const isQualityFirst = budget < (snap.compactAt ?? snap.window)
-  const limitLabel = isQualityFirst ? 'quality limit' : snap.compactAt !== undefined ? 'auto-compact' : 'window'
-  const status = statusOf(snap, d.quality, d.compacting)
-  const pressure = status.pressure
-  const isMarked = budget < Math.max(snap.window, snap.tokens, 1)
-
-  const inUse = snap.rows.filter(r => r.kind === 'used')
-  const conversation = inUse.find(r => /^messages/i.test(r.name))
-  const setup = inUse.filter(r => r !== conversation).sort((a, b) => b.tokens - a.tokens)
-  const setupTokens = setup.reduce((sum, r) => sum + r.tokens, 0)
-  const total = inUse.reduce((sum, r) => sum + r.tokens, 0)
-  // The room kept free past auto-compact, listed apart from what is in context
-  const buffer = bufferOf(snap)
-  // Only the exact count may say a row is too large
+  const view = derivePaneView(d, 'web')
+  const { isExact, budget, limitLabel, status, inUse, conversation, setup, setupTokens, buffer, canResume, picker, eaten, guardTarget, canGuard } = view
+  const pressure = view.pressure
+  const isMarked = view.isMarked
+  const total = view.inContext
+  // Exact counts highlight rows in red; estimates mark heavy rows with amber `~` and a dim tip
   const isLarge = (r: Row) => isExact && isHeavy(r, snap, d.quality)
-
-  const canResume = d.live.fresh === true
-  const picker: Picker = canResume ? d.picker : { state: 'closed' }
-  const eaten = shownEaters(d.live, d.quality)
-  const guardTarget = nextGuard(eaten, d.guards)
-  const canGuard = guardTarget !== undefined
+  const isEstimateLarge = (r: Row) => !isExact && isHeavy(r, snap, d.quality)
 
   // The summary is the one framed card: the verdict, the meter and the next
   // step. Every other group is a flat section under a hairline, so the frame
@@ -519,6 +499,7 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
     hasSlot?: boolean
     tree?: 'mid' | 'last'
     isWarn?: boolean
+    isEstimateWarn?: boolean
     isQuiet?: boolean
     tip?: string
     isTipShown?: boolean
@@ -545,7 +526,7 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
             )}
           </Box>
           <Box flexShrink={0} paddingLeft={1}>
-            <Text color={p.isWarn ? 'error' : undefined} dimColor={!p.isWarn}>
+            <Text color={p.isWarn ? 'error' : p.isEstimateWarn ? 'warning' : undefined} dimColor={!p.isWarn && !p.isEstimateWarn}>
               {p.value}
             </Text>
             {p.share !== undefined && (
@@ -588,7 +569,7 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
 
   // The meter, its lens under the pointer and its scale under it (meterBox).
   // Drawn wider than the card, so the page fits it to the card's width
-  const windowShare = Math.round((snap.tokens / Math.max(1, snap.window)) * 100)
+  const windowShare = view.windowShare
   const meter = () => (
     <Box width="100%">
       {meterBox(ui, {
@@ -608,27 +589,11 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
 
   // What to do now: a few words, a line on what the press does, and one
   // primary button; or nothing
-  type Next = { text: string; detail?: string; color?: Color; press?: 'compact' | 'guard' | 'handoff' | 'resume' }
-  const next: Next | undefined = d.compacting
-    ? { text: 'Keeping your goal, rules and decisions…', color: 'claude' }
-    : canResume && picker.state === 'closed'
-      ? { text: 'Pick up a past session?', press: 'resume' }
-      : pressure >= 0.8
-        ? { text: 'Compact before answers slip', detail: 'Keeps your goal, rules and decisions', color: 'error', press: 'compact' }
-        : pressure >= 0.5 && canGuard
-          ? {
-              text: 'One output takes a lot of room',
-              detail: `Guard asks Claude to ${guardTarget?.tool === 'Read' ? 'read only a range' : 'trim it'} next time`,
-              color: 'warning',
-              press: 'guard',
-            }
-          : pressure >= 0.5
-            ? { text: 'Hand off before it gets tight', detail: 'Writes a note a fresh session starts from', color: 'warning', press: 'handoff' }
-            : undefined
+  const next: NextStep | undefined = view.nextStep
 
   // Collapsed, each group shows its largest few; "Show all" at the foot opens
   // every group at once, and the finer lists with them
-  const setupShown = d.expanded ? setup : setup.filter((r, i) => i < SETUP_ROWS || isLarge(r))
+  const setupShown = d.expanded ? setup : setup.filter((r, i) => i < SETUP_ROWS || isLarge(r) || isEstimateLarge(r))
   const setupHidden = setup.filter(r => !setupShown.includes(r))
   const isTarget = (t: (typeof eaten)[number]) => {
     const g = guardOf(t)
@@ -647,6 +612,7 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
     compact: { label: d.compacting ? 'Compacting…' : 'Compact', hotkey: 'c', onPress: actions.compact },
     handoff: { label: 'Handoff', hotkey: 'w', onPress: actions.handoff },
     guard: { label: 'Guard', hotkey: 'x', onPress: actions.guard },
+    cycleGuard: { label: 'Next target', hotkey: ']', onPress: actions.cycleGuard ?? (() => undefined) },
     exact: { label: 'Exact count', hotkey: 'r', onPress: actions.exact },
     resume: { label: picker.state === 'closed' ? 'Resume' : 'Close', hotkey: 'p', onPress: actions.resume },
     more: { label: d.expanded ? 'Show less' : 'Show all', hotkey: 'e', onPress: actions.toggleExpanded },
@@ -657,10 +623,8 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
     </Box>
   )
 
-  const room = budget - snap.tokens
-  const end = d.cacheEnd
-  const left = end === null ? 0 : end - d.now
-  const isCold = end !== null && left <= 0
+  const room = view.room
+  const { end, left, isCold } = view.cache
   // Under the meter, this session's figures; the plan's, which are the
   // account's and not this conversation's, sit at the foot
   const session = [
@@ -668,12 +632,13 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
     ...(d.live.delta > 0 ? [`+${fmt(d.live.delta)} this turn`] : []),
     ...(end === null ? [] : [isCold ? 'cache cold' : `cache ${Math.max(1, Math.ceil(left / 60_000))}m`]),
     ...(snap.cost !== undefined && snap.cost >= 0.01 ? [`$${snap.cost.toFixed(2)}`] : []),
+    ...(d.savedTokens && d.savedTokens > 0 ? [`saved ~${fmt(d.savedTokens)}`] : []),
   ]
 
   // The verdict leads with the share of the limit it is read from, so the
   // figure and the advice under it tell the same story; the window's own
   // share is the meter's to show
-  const limitShare = Math.round(pressure * 100)
+  const limitShare = view.limitShare
   const summary = (
     <Box key="summary" flexDirection="column" width="100%" borderStyle="round" borderColor="subtle" paddingX={1} flexShrink={0}>
       <Box width="100%" justifyContent="space-between">
@@ -696,12 +661,44 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
         </Text>
       </Box>
       <Box width="100%" {...clip}>
-        <Text dimColor wrap="truncate-end">
+        <Text dimColor wrap="wrap">
           {session.map((f, i) => (
             <Text color={f === 'cache cold' ? 'warning' : undefined}>{`${i > 0 ? ' · ' : ''}${f}`}</Text>
           ))}
         </Text>
       </Box>
+      {(() => {
+        if (view.runway.points.length < 2) return undefined
+        const Svg = 'Svg' in ui ? ui.Svg : undefined
+        const maxVal = Math.max(snap.window, view.budget)
+        const runwayText = formatRunwayText(view.runway)
+        return (
+          <Box key="runway" width="100%" alignItems="center" justifyContent="space-between" flexWrap="wrap" marginTop={0.5} columnGap={1} rowGap={0.25}>
+            <Box flexShrink={0} alignItems="center" columnGap={0.75}>
+              <Text dimColor>Context growth</Text>
+              {Svg ? (
+                <Svg
+                  source={sparklineSvg(view.runway.points, maxVal, view.budget, 84, 20)}
+                  alt=""
+                  width={84}
+                  height={20}
+                />
+              ) : (
+                <Text color={view.pressure >= 1 ? 'error' : view.pressure >= 0.8 ? 'warning' : 'success'}>
+                  {sparklineText(view.runway.points, maxVal, 16)}
+                </Text>
+              )}
+            </Box>
+            {runwayText !== '' && (
+              <Box flexShrink={1} {...clip}>
+                <Text dimColor wrap="wrap">
+                  {runwayText}
+                </Text>
+              </Box>
+            )}
+          </Box>
+        )
+      })()}
       {next && (
         <Box width="100%" justifyContent="space-between" alignItems="center" flexWrap="wrap" marginTop={1} rowGap={0.5} columnGap={1}>
           <Box flexDirection="column" flexShrink={1} {...clip}>
@@ -733,10 +730,11 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
           key: 'row-Conversation',
           mark: { colors: [colorOf(conversation.name)] },
           label: labelOf(conversation.name),
-          value: fmt(conversation.tokens),
+          value: isEstimateLarge(conversation) ? `~${fmt(conversation.tokens)}` : fmt(conversation.tokens),
           share: shareOf(conversation.tokens, total),
           isWarn: isLarge(conversation),
-          tip: isLarge(conversation) ? ruleOf(conversation.name)?.fix : undefined,
+          isEstimateWarn: isEstimateLarge(conversation),
+          tip: isLarge(conversation) || isEstimateLarge(conversation) ? ruleOf(conversation.name)?.fix : undefined,
           isTipShown: true,
         })}
       {setup.length > 0 &&
@@ -754,11 +752,12 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
           tree: i === setupShown.length - 1 && setupHidden.length === 0 ? 'last' : 'mid',
           mark: { colors: [colorOf(r.name)] },
           label: labelOf(r.name),
-          value: fmt(r.tokens),
+          value: isEstimateLarge(r) ? `~${fmt(r.tokens)}` : fmt(r.tokens),
           share: shareOf(r.tokens, total),
           isQuiet: true,
           isWarn: isLarge(r),
-          tip: isLarge(r) ? (ruleOf(r.name)?.fix ?? 'Bigger than usual') : undefined,
+          isEstimateWarn: isEstimateLarge(r),
+          tip: isLarge(r) || isEstimateLarge(r) ? (ruleOf(r.name)?.fix ?? 'Bigger than usual') : undefined,
           isTipShown: true,
         }),
       )}
@@ -780,13 +779,20 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
           share: '',
           tip: `Claude Code keeps the window's last ${fmt(buffer)} free, so auto-compact at ${fmt(snap.window - buffer)} has room to run`,
         })}
+      {!isExact && view.flagged.length > 0 && (
+        <Box key="row-estimate-note" width="100%" marginTop={0.5} {...clip}>
+          <Text dimColor wrap="wrap">
+            Amber ~ values are estimates — run Exact count to verify
+          </Text>
+        </Box>
+      )}
     </Box>,
   )
 
   // The tool outputs filling the conversation: the tool, then what it ran on,
   // dim. Only the row Guard acts on, and one already guarded, carry a mark,
   // so no colour here reads as a part of the meter.
-  const all = scaled(d.live)
+  const all = view.allEaters
   const hasOutputMarks = eatenShown.some(t => {
     const g = guardOf(t)
     return isTarget(t) || (g !== undefined && isGuarded(d.guards, g))
@@ -879,8 +885,9 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
       {snap.limits.map(l => {
         const p = Math.max(0, Math.min(100, Math.round(l.percent)))
         const fill = usageColor(p)
+        const reset = formatResetIn(l.resetsAt, d.now)
         return (
-          <Box key={`plan-${l.kind}`} width={11} flexGrow={1} alignItems="center">
+          <Box key={`plan-${l.kind}`} width={reset ? 15 : 11} flexGrow={1} alignItems="center">
             <Box flexShrink={0}>
               <Text dimColor>{`${limitName(l.kind)} `}</Text>
             </Box>
@@ -890,6 +897,7 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
             </Box>
             <Box flexShrink={0}>
               <Text color={p >= 50 ? fill : undefined} dimColor={p < 50}>{` ${p}%`}</Text>
+              {reset !== '' && <Text dimColor>{` · ${reset}`}</Text>}
             </Box>
           </Box>
         )
@@ -900,7 +908,15 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
   // The actions the next step did not take, quiet, at the foot; the exact count
   // only while the sizes are estimates, and one "Show all" for every group
   const rest = (
-    ['compact', 'handoff', ...(canGuard ? ['guard'] : []), ...(isExact ? [] : ['exact']), ...(canResume ? ['resume'] : []), ...(canExpand ? ['more'] : [])] as (keyof typeof ACTION)[]
+    [
+      'compact',
+      'handoff',
+      ...(canGuard ? ['guard'] : []),
+      ...(view.unguardedCount >= 2 && actions.cycleGuard ? ['cycleGuard'] : []),
+      ...(isExact ? [] : ['exact']),
+      ...(canResume ? ['resume'] : []),
+      ...(canExpand ? ['more'] : []),
+    ] as (keyof typeof ACTION)[]
   ).filter(k => k !== next?.press)
 
   // The plan's limits are the pane's footer: the tree is held at least as
@@ -913,6 +929,24 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
       {inUse.length > 0 && breakdown}
       {all.length > 0 && eaters}
       {d.expanded && lists.map(list)}
+      {d.handoffConfirm && (
+        <Box
+          key="handoff-confirm"
+          flexDirection="column"
+          width="100%"
+          borderStyle="round"
+          borderColor="claude"
+          paddingX={1}
+          marginTop={1}
+          flexShrink={0}
+        >
+          <Text wrap="wrap">Handoff saved (copied). Start a fresh session?</Text>
+          <Box width="100%" flexWrap="wrap" marginTop={0.5} columnGap={1} rowGap={0.5}>
+            <Button key="handoff-fresh" label="Start fresh" variant="primary" onPress={actions.confirmHandoffFresh ?? (() => undefined)} />
+            <Button key="handoff-keep" label="Keep current" variant="secondary" onPress={actions.cancelHandoffConfirm ?? (() => undefined)} />
+          </Box>
+        </Box>
+      )}
       <Box flexDirection="column" width="100%" paddingX={1} marginTop={1} flexShrink={0}>
         {hairline}
         <Box width="100%" flexWrap="wrap" marginTop={1} rowGap={0.5} columnGap={1}>

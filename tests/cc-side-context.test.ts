@@ -2,10 +2,69 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { On, SessionMessage, SessionUsage, UiPane } from 'claude-code'
 import type { TestBody } from 'claude-code/testing'
 
-import { EaterIndex, GUARD_TTL, agoOf, bashKey, commandOf, eatersOf, estimate, fitWidth, guardHit, projectSlug, targetOf, titleOf, widthOf } from '../hooks/analysis'
+import {
+  EaterIndex,
+  GUARD_TTL,
+  HEAVY_TOOL_BADGE_FLOOR,
+  PRESERVE_MARK,
+  agoOf,
+  bashKey,
+  commandOf,
+  eatersOf,
+  estimate,
+  estimateOutput,
+  fingerprintOf,
+  fitWidth,
+  guardHit,
+  handoffOf,
+  isLive,
+  openTasks,
+  parseRepoGuards,
+  preserveOf,
+  projectSlug,
+  rawOf,
+  rebaseGuardPaths,
+  requestsOf,
+  serializeRepoGuards,
+  serializeRepoGuardsDetailed,
+  targetOf,
+  titleOf,
+  widthOf,
+} from '../hooks/analysis'
+import {
+  CACHE_ALARM_FLOOR,
+  CACHE_NOTIFY_KEY,
+  LEAD_1H_MS,
+  LEAD_5M_MS,
+  alarmEnabledFor,
+  cancelCacheAlarm,
+  checkCacheAlarmOnTick,
+  effectiveTtlMs,
+  resetCacheAlarm,
+  scheduleCacheAlarm,
+} from '../hooks/cache'
+import { getCapReasons, getCaps, redactSafe, resetCaps } from '../hooks/caps'
+import { REPO_GUARDS, guardRoots } from '../hooks/guards'
+import { HANDOFF, HANDOFF_IGNORE, RESUME, handoffPressed, safeBranchSlug } from '../hooks/handoff'
+import { EMPTY_METRICS, bumpMetric, readMetrics } from '../hooks/metrics'
 import { shownEaters } from '../hooks/pane'
 import { meterSource, unfollowOffset } from '../hooks/pane-web'
-import { autoCompactNote, cacheEndOf, isStaleBreakdown, pinOf, setupOf, wholeOf, windowOf } from '../hooks/register'
+import { register } from '../hooks/register'
+import { autoCompactNote, cacheEndOf, isStaleBreakdown, pinOf, setupOf, toSnapshot, wholeOf, windowOf } from '../hooks/register'
+import { SPILL_DIR, SPILL_MAX_BYTES, SPILL_TTL_MS, buildSpillPreview, maybeSpillResult, pruneSpills, resetSpillState } from '../hooks/spill'
+import {
+  type PaneData,
+  RUNWAY_SHOW_TURNS_MAX,
+  derivePaneView,
+  derivePromptHint,
+  deriveRunway,
+  deriveTurnZeroAudit,
+  formatResetIn,
+  formatRunwayText,
+  sparklineSvg,
+  sparklineText,
+} from '../hooks/viewmodel'
+import type { Live, Snapshot } from '../types'
 
 const PANE = 'side-context'
 const START = { cwd: '/tmp', surface: 'terminal', isInteractive: true } as const
@@ -68,13 +127,19 @@ const transcript: SessionMessage[] = [
 ]
 
 // The engine beneath the plugin: a pane list it keeps, and the usage above
-const engine = (on: On, current: SessionUsage = usage, messages: () => SessionMessage[] = () => transcript, readUsage?: () => SessionUsage) => {
+const engine = (
+  on: On,
+  current: SessionUsage = usage,
+  messages: () => SessionMessage[] = () => transcript,
+  readUsage?: () => SessionUsage,
+  cwd: string = START.cwd,
+) => {
   const panes: UiPane[] = []
   const toasts: string[] = []
   const breakdowns: (string | undefined)[] = []
   const clock = mock.clock(on, { now: 1_000_000 })
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: START.cwd }))
+  on('session.cwd', () => ({ value: cwd }))
   on('session.measure', (_$, e) => ({ changed: e.changed }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
   on('turn.complete', (_$, e) => ({ text: e.answer, usage: e.usage }))
@@ -176,7 +241,8 @@ test('draws the breakdown on every surface', async ($, on) => {
       expect(drawn).not.toContain('["turn"]')
       // full labels, not clipped; an estimate only raises the question
       expect(drawn).toContain('System prompt')
-      expect(drawn).toContain('may be large')
+      expect(drawn).toContain('~ rows may be large')
+      expect(drawn).not.toContain('? 9.7k')
       expect(drawn).toContain('Disable unused plugins in /plugin')
     } else {
       // laid out by the page at the slot's width, never in counted cells
@@ -199,9 +265,14 @@ test('draws the breakdown on every surface', async ($, on) => {
       // one fact per row, with its share of what is in context
       expect(drawn).toContain('System prompt')
       expect(drawn).toContain('["84%"]')
-      // an estimate neither flags a row nor gives a fix, nor takes the next
-      // step: the count is a quiet button at the foot
-      expect(drawn).not.toContain('Disable unused plugins in /plugin')
+      // on an estimate, a heavy setup row gets an amber `~` warning and dim fix
+      // hint — never red `error` (exact count owns red `error`)
+      expect(drawn).toContain('~9.7k')
+      expect(drawn).not.toContain('? 9.7k')
+      expect(drawn).toContain('Amber ~ values are estimates — run Exact count to verify')
+      expect(drawn).toContain('"color":"warning"')
+      expect(drawn).toContain('Disable unused plugins in /plugin')
+      expect(drawn).not.toContain('"color":"error"')
       expect(drawn).not.toContain('Sizes are estimates')
       expect(drawn.match(/"variant":"primary"/g)?.length).toBe(1)
       expect(drawn).toContain('"label":"Exact count","hotkey":"r","variant":"secondary"')
@@ -238,6 +309,7 @@ test('on the page the exact count flags a row, its fix under the pointer', async
   const drawn = JSON.stringify(await pane.drawn())
   expect(drawn).toContain('Disable unused plugins in /plugin')
   expect(drawn).toContain('"display":"none"')
+  expect(drawn).not.toContain('Amber ~ values are estimates')
   expect(drawn).not.toContain('Exact count')
 })
 
@@ -1252,10 +1324,10 @@ test('off the terminal the strip shows the context and opens the pane on demand'
   // the whole window, the room left in it named under the lens too
   expect(drawn).toContain('42% of the 200.0k window in use, limit at 167.0k')
   expect(drawn).toContain('>Free</tspan>')
-  // its scale either side of it: 0 and the window
+  // Strip omits axis ticks (0 / 200k) to avoid clipping on narrow panes
   const figure = (text: string) => `{"type":"Box","props":{"flexShrink":0},"children":[{"type":"Text","props":{"dimColor":true},"children":["${text}"]}]}`
-  expect(drawn).toContain(`"alignItems":"center"},"children":[${figure('0')}`)
-  expect(drawn).toContain(`${figure('200k')}]}`)
+  expect(drawn).not.toContain(`"alignItems":"center"},"children":[${figure('0')}`)
+  expect(drawn).not.toContain(`${figure('200k')}]}`)
   expect(drawn).toContain('"label":"Details"')
   expect(drawn).not.toContain('"key":"compact"')
 
@@ -1884,4 +1956,3015 @@ test('meterSource escapes XML characters in category names and renders a fill wh
   const noRows = meterSource({ snap: { ...base, rows: [] }, delta: 0, budget: 167_000, W: 240, BH: 20, H: 40 })
   expect(noRows).toContain('Conversation')
   expect(noRows).toContain('#3fa877')
+})
+
+test('redactSafe records capability status and fails open with the original text', async () => {
+  resetCaps()
+  expect(new Set(Object.values(getCaps()))).toEqual(new Set(['unknown']))
+  let redact = async (text: string) => text.replace('secret', '[REDACTED]')
+  const fake = { session: { redact: (text: string) => redact(text) } } as never
+
+  expect(await redactSafe(fake, 'my secret note')).toBe('my [REDACTED] note')
+  expect(getCaps().redact).toBe('ok')
+
+  resetCaps()
+  expect(getCaps().redact).toBe('unknown')
+  redact = async () => {
+    throw new Error('redaction unsupported')
+  }
+  expect(await redactSafe(fake, 'my secret note')).toBe('my secret note')
+  expect(getCaps().redact).toBe('unavailable')
+  expect(getCapReasons().redact).toBe('redaction unsupported')
+  resetCaps()
+})
+
+test('redactSafe chunks large inputs at <=64k on line boundaries and preserves partial redactions on chunk error', async () => {
+  resetCaps()
+  const seenChunks: string[] = []
+  let failChunk = -1
+  const fake = {
+    session: {
+      redact: async (text: string) => {
+        seenChunks.push(text)
+        if (seenChunks.length - 1 === failChunk) throw new Error('chunk rejected')
+        return text.replaceAll('TOP_SECRET', '[REDACTED]')
+      },
+    },
+  } as never
+
+  // 1. Multi-line >64k with a newline right at index 64,000: every chunk <= 64,000 and newlines preserved
+  const line = `${'a'.repeat(99)}\n`
+  const exactBoundary = `${line.repeat(639)}${'b'.repeat(100)}\n${'c'.repeat(50)}TOP_SECRET\n`
+  expect(exactBoundary[64_000]).toBe('\n')
+  const multiOut = await redactSafe(fake, exactBoundary)
+  expect(seenChunks.length).toBeGreaterThanOrEqual(2)
+  expect(seenChunks.every(c => c.length <= 64_000)).toBe(true)
+  expect(multiOut).toBe(exactBoundary.replaceAll('TOP_SECRET', '[REDACTED]'))
+  expect(multiOut.split('\n').length).toBe(exactBoundary.split('\n').length)
+  expect(getCaps().redact).toBe('ok')
+
+  // 2. Single line >64k with no newlines: splits cleanly without looping infinitely
+  seenChunks.length = 0
+  const oneLine = `${'x'.repeat(70_000)}TOP_SECRET`
+  const oneLineOut = await redactSafe(fake, oneLine)
+  expect(seenChunks.length).toBe(2)
+  expect(seenChunks.every(c => c.length <= 64_000)).toBe(true)
+  expect(oneLineOut).toBe(`${'x'.repeat(70_000)}[REDACTED]`)
+
+  // 3. Partial chunk failure: chunk 1 redaction is preserved, chunk 2 fails open, reason is recorded
+  resetCaps()
+  seenChunks.length = 0
+  failChunk = 1
+  const partialInput = `TOP_SECRET ${'m'.repeat(63_990)}\nTOP_SECRET tail\n`
+  const partialOut = await redactSafe(fake, partialInput)
+  expect(partialOut.startsWith('[REDACTED] ')).toBe(true)
+  expect(partialOut.endsWith('TOP_SECRET tail\n')).toBe(true)
+  expect(getCaps().redact).toBe('unavailable')
+  expect(getCapReasons().redact).toBe('chunk rejected')
+  resetCaps()
+})
+
+test('metrics read and bump fail open over a missing, partial or broken store', async () => {
+  let data: unknown = undefined
+  const writes: string[] = []
+  const store = {
+    get: async () => data,
+    set: async (key: string, value: unknown) => {
+      writes.push(key)
+      data = value
+    },
+  }
+  const fake = { store } as never
+  expect(await readMetrics(fake)).toEqual(EMPTY_METRICS)
+  await bumpMetric(fake, 'guardHits')
+  await bumpMetric(fake, 'guardHits', 2)
+  await bumpMetric(fake, 'handoffsRun')
+  expect(writes.every(key => key === 'metrics')).toBe(true)
+  expect(await readMetrics(fake)).toEqual({ ...EMPTY_METRICS, guardHits: 3, handoffsRun: 1 })
+
+  data = { guardHits: 4, badgesShown: 'many', handoffsRun: -1, compactionsAuto: 2, extra: 9 }
+  expect(await readMetrics(fake)).toEqual({ ...EMPTY_METRICS, guardHits: 4, compactionsAuto: 2 })
+  data = ['bad']
+  expect(await readMetrics(fake)).toEqual(EMPTY_METRICS)
+
+  const broken = {
+    store: {
+      get: async () => {
+        throw new Error('no store')
+      },
+      set: async () => {
+        throw new Error('no store')
+      },
+    },
+  } as never
+  expect(await readMetrics(broken)).toEqual(EMPTY_METRICS)
+  await bumpMetric(broken, 'guardHits')
+})
+
+test('metrics sanitize partial and non-numeric stored values', async () => {
+  const fake = {
+    store: {
+      get: async () => ({ guardHits: 2, hintsAccepted: 'two', unknown: 9 }),
+      set: async () => undefined,
+    },
+  } as never
+  expect(await readMetrics(fake)).toEqual({ ...EMPTY_METRICS, guardHits: 2 })
+  const bad = { store: { get: async () => ({ guardHits: Infinity, hintsShown: NaN, handoffsRun: 1 }) } } as never
+  expect(await readMetrics(bad)).toEqual({ ...EMPTY_METRICS, handoffsRun: 1 })
+})
+
+test('fingerprintOf keeps both ends of a long summary, and requestsOf matches legacy and new memos', () => {
+  const prefix = 'P'.repeat(250)
+  const first = `${prefix} ending A`
+  const second = `${prefix} ending B`
+  expect(fingerprintOf('short')).toBe('short')
+  expect(fingerprintOf(first)).toBe(`${first.length}:${first.slice(0, 120)}:${first.slice(-80)}`)
+  expect(fingerprintOf(first)).not.toBe(fingerprintOf(second))
+
+  const legacySummary = `${'Q'.repeat(210)} legacy ending`
+  const messages = [
+    { role: 'user', text: legacySummary, toolUses: [] },
+    { role: 'user', text: first, toolUses: [] },
+    { role: 'user', text: second, toolUses: [] },
+    { role: 'user', text: 'the actual request', toolUses: [] },
+  ] as SessionMessage[]
+  expect(requestsOf(messages, [legacySummary.slice(0, 200), fingerprintOf(first)])).toEqual([second, 'the actual request'])
+})
+
+// Figures for the shared pane view: terminal and desktop read the same state
+const viewSnapshot = (overrides: Partial<Snapshot> = {}): Snapshot => ({
+  at: 1_000_000,
+  detail: 'full',
+  tokens: 84_000,
+  window: 200_000,
+  percent: 42,
+  compactAt: 167_000,
+  rows: [
+    { name: 'System prompt', tokens: 4_000, color: 'promptBorder', kind: 'used' },
+    { name: 'Skills', tokens: 9_700, color: 'warning', kind: 'used' },
+    { name: 'Messages', tokens: 70_300, color: 'claude', kind: 'used' },
+    { name: 'MCP tools (deferred)', tokens: 55_800, color: 'inactive', kind: 'deferred' },
+    { name: 'Free space', tokens: 83_000, color: 'inactive', kind: 'free' },
+    { name: 'Autocompact buffer', tokens: 33_000, color: 'inactive', kind: 'buffer' },
+  ],
+  memory: [],
+  mcp: [],
+  skills: [],
+  model: 'claude',
+  grid: [],
+  legend: [],
+  counted: 84_000,
+  measuredAgainst: 200_000,
+  limits: [],
+  ...overrides,
+})
+
+const viewLive = (snapshot: Snapshot, overrides: Partial<Live> = {}): Live => ({
+  snapshot,
+  delta: 0,
+  last: null,
+  history: [],
+  eaters: [{ tool: 'Read', target: 'src/big.ts', tokens: 20_000, count: 1, raw: '/repo/src/big.ts' }],
+  lastReply: null,
+  warned: { cold: false, quality: false },
+  stats: { peak: 0, compactions: 0, colds: 0 },
+  scale: 1,
+  exactAt: null,
+  memo: { summaries: [] },
+  fresh: false,
+  seed: null,
+  ...overrides,
+})
+
+const viewData = (live: Live, overrides: Partial<PaneData> = {}): PaneData => ({
+  live,
+  expanded: false,
+  storage: false,
+  compacting: false,
+  guards: [],
+  picker: { state: 'closed' },
+  now: 1_000_000,
+  columns: 80,
+  quality: 400_000,
+  cacheEnd: 1_300_000,
+  desktop: false,
+  surface: 'terminal',
+  ...overrides,
+})
+
+test('derivePaneView computes the shared terminal and desktop figures', () => {
+  const live = viewLive(viewSnapshot())
+  const terminal = derivePaneView(viewData(live))
+  expect(terminal.isExact).toBe(true)
+  expect(terminal.budget).toBe(167_000)
+  expect(terminal.isQualityFirst).toBe(false)
+  expect(terminal.limitLabel).toBe('auto-compact')
+  expect(terminal.markLabel).toBe('auto-compact')
+  expect(terminal.hasMark).toBe(true)
+  expect(terminal.isMarked).toBe(true)
+  expect(terminal.pressure).toBe(84_000 / 167_000)
+  expect(terminal.status).toMatchObject({ color: 'warning', text: 'Filling up' })
+  expect(terminal.inWindow).toHaveLength(5)
+  expect(terminal.deferred.map(r => r.name)).toEqual(['MCP tools (deferred)'])
+  expect(terminal.conversation?.name).toBe('Messages')
+  expect(terminal.setupTokens).toBe(13_700)
+  expect(terminal.inContext).toBe(84_000)
+  expect(terminal.buffer).toBe(33_000)
+  expect(terminal.flagged.map(r => r.name)).toEqual(['Skills'])
+  expect(terminal.allEaters[0]?.tokens).toBe(20_000)
+  expect(terminal.guardTarget).toMatchObject({ tool: 'Read', key: '/repo/src/big.ts', label: 'src/big.ts' })
+  expect(terminal.canGuard).toBe(true)
+  expect(terminal.canResume).toBe(false)
+  expect(terminal.room).toBe(83_000)
+  expect(terminal.windowShare).toBe(42)
+  expect(terminal.percent).toBe(42)
+  expect(terminal.cache).toEqual({ end: 1_300_000, left: 300_000, isCold: false })
+  expect(terminal.nextStep).toEqual({
+    text: 'One output takes a lot of room',
+    detail: 'x asks Claude to read only a range next time',
+    color: 'warning',
+    press: 'guard',
+  })
+  expect(terminal.turnZeroAudit).toBeNull()
+
+  const desktop = derivePaneView(viewData(live, { desktop: true, surface: 'desktop' }))
+  expect(desktop.guardTarget).toMatchObject({ tool: 'Read', key: '/repo/src/big.ts' })
+  expect(desktop.nextStep).toEqual({
+    text: 'One output takes a lot of room',
+    detail: 'Guard asks Claude to read only a range next time',
+    color: 'warning',
+    press: 'guard',
+  })
+  // the page shows nothing when there is nothing to do, and its words differ from the terminal's
+  const idle = derivePaneView(viewData(viewLive(viewSnapshot({ tokens: 10_000, percent: 5 })), { desktop: true }))
+  expect(idle.nextStep).toBeUndefined()
+  const compacting = derivePaneView(viewData(live, { desktop: false, compacting: true }))
+  expect(compacting.nextStep).toMatchObject({ text: 'Keeping your goal, rules and decisions…', color: 'claude' })
+  const resume = derivePaneView(viewData(viewLive(viewSnapshot(), { fresh: true })))
+  expect(resume.canResume).toBe(true)
+  expect(resume.nextStep).toEqual({ text: 'Pick up a past session?', press: 'resume' })
+  // the terminal grid view keeps x off while /context's count is shown
+  const grid = derivePaneView(viewData(live, { storage: true }))
+  expect(grid.guardTarget).toBeUndefined()
+  expect(grid.nextStep).toMatchObject({ text: 'Hand off before it gets tight', press: 'handoff' })
+})
+
+test('deriveTurnZeroAudit names the setup loaded before a fresh conversation', () => {
+  const snap = viewSnapshot({
+    tokens: 16_500,
+    rows: [
+      { name: 'System prompt', tokens: 10_000, color: 'promptBorder', kind: 'used' },
+      { name: 'Skills', tokens: 6_000, color: 'warning', kind: 'used' },
+      { name: 'Messages', tokens: 500, color: 'claude', kind: 'used' },
+      { name: 'Free space', tokens: 183_500, color: 'inactive', kind: 'free' },
+    ],
+  })
+  expect(deriveTurnZeroAudit(null, true)).toBeNull()
+  expect(deriveTurnZeroAudit(snap, false)).toBeNull()
+  expect(deriveTurnZeroAudit(snap, null)).toBeNull()
+  expect(deriveTurnZeroAudit(snap, true)).toEqual({
+    setupTokens: 16_000,
+    topName: 'System prompt',
+    topTokens: 10_000,
+    label: 'System prompt',
+  })
+  const live = viewLive(snap, { fresh: true })
+  expect(derivePaneView(viewData(live)).turnZeroAudit?.topName).toBe('System prompt')
+  const busy = viewSnapshot({
+    rows: [
+      { name: 'System prompt', tokens: 16_000, color: 'promptBorder', kind: 'used' },
+      { name: 'Messages', tokens: 2_000, color: 'claude', kind: 'used' },
+    ],
+  })
+  expect(deriveTurnZeroAudit(busy, true)).toBeNull()
+  const small = viewSnapshot({
+    rows: [
+      { name: 'System prompt', tokens: 10_000, color: 'promptBorder', kind: 'used' },
+      { name: 'Skills', tokens: 4_999, color: 'warning', kind: 'used' },
+    ],
+  })
+  expect(deriveTurnZeroAudit(small, true)).toBeNull()
+})
+
+test('/side-context doctor reports capabilities, gitignore, guards and metrics', async ($, on) => {
+  resetCaps()
+  engine(on)
+  mock.store(on, {
+    'guards:/tmp': [{ tool: 'Read', key: '/repo/a.ts', label: 'a.ts', tokens: 9_000, at: 1_000_000 }],
+    metrics: { guardHits: 3, handoffsRun: 1 },
+  })
+  on('session.redact', (_$, e) => ({ value: e.text }))
+  on('ui.copy', () => ({ value: { isCopied: true } }))
+  let mode: 'missing' | 'present' | 'throw' = 'missing'
+  on('fs.exists', () => {
+    if (mode === 'throw') throw new Error('unreadable')
+    return { value: mode === 'present' }
+  })
+  await $.session.start(START)
+  // A stats report passes through the plugin's redaction capability first
+  await $.command.run(run('stats'))
+
+  const missing = (await $.command.run(run('doctor'))) as { text: string }
+  expect(missing.text).toContain('Side-context doctor')
+  expect(missing.text).toContain('redact ok')
+  expect(missing.text).toContain('promptCache untested')
+  expect(missing.text).not.toContain('uiAsk')
+  expect(missing.text).toContain('missing (.claude/side-context/.gitignore)')
+  expect(missing.text).toContain('1 local · 0 repo')
+  expect(missing.text).toContain('handoffs 1 (0 rotated)')
+  expect(missing.text).toContain('guard hits 3')
+
+  mode = 'present'
+  expect(((await $.command.run(run('doctor'))) as { text: string }).text).toContain('present (.claude/side-context/.gitignore)')
+  mode = 'throw'
+  expect(((await $.command.run(run('doctor'))) as { text: string }).text).toContain('unknown (.claude/side-context/.gitignore)')
+  resetCaps()
+})
+
+test('handoff and stats pass their text through session.redact before writing or copying', async ($, on) => {
+  const secretTranscript: SessionMessage[] = [
+    { role: 'user', text: 'Fix the secret-token handling', toolUses: [] },
+    {
+      role: 'assistant',
+      text: '',
+      toolUses: [{ tool_use_id: 's1', tool: 'Read', input: { file_path: '/repo/secret-token.ts' }, text: 'x'.repeat(40_000) }],
+    },
+    { role: 'assistant', text: 'done', toolUses: [] },
+  ]
+  engine(on, usage, () => secretTranscript)
+  mock.store(on)
+  const redacted: string[] = []
+  on('session.redact', (_$, e) => {
+    redacted.push(e.text)
+    return { value: e.text.replaceAll('secret-token', '[REDACTED]') }
+  })
+  const written: { path: string; text: string }[] = []
+  const copied: string[] = []
+  on('fs.write', (_$, e) => {
+    written.push(e)
+    return { value: undefined }
+  })
+  on('ui.copy', (_$, e) => {
+    copied.push(e.text)
+    return { value: { isCopied: true } }
+  })
+  await $.session.start(START)
+
+  await $.command.run(run('handoff'))
+  const note = written.find(w => slashed(w.path).endsWith('.claude/side-context/handoff.md'))?.text ?? ''
+  expect(note).toContain('[REDACTED]')
+  expect(note).not.toContain('secret-token')
+  expect(((await $.command.run(run('doctor'))) as { text: string }).text).toContain('handoffs 1 (0 rotated)')
+
+  await $.command.run(run('stats'))
+  expect(copied.at(-1)).toContain('Session stats')
+  expect(copied.at(-1)).toContain('[REDACTED].ts')
+  expect(copied.at(-1)).not.toContain('secret-token')
+  expect(redacted.length).toBeGreaterThanOrEqual(2)
+})
+
+test('compaction metrics count auto, manual and pane-started compactions once', async ($, on) => {
+  const { clock } = engine(on)
+  mock.store(on)
+  on('session.compact', () => ({ messages: [{ role: 'user' as const, text: 'Summary', toolUses: [] }], tokensBefore: 150_000, tokensAfter: 30_000 }))
+  await $.session.start({ ...START, surface: 'desktop' })
+
+  await $.session.compact({ trigger: 'auto', messages: transcript })
+  await $.session.compact({ trigger: 'manual', messages: transcript })
+  let report = ((await $.command.run(run('doctor'))) as { text: string }).text
+  expect(report).toContain('compactions 1 auto, 1 manual')
+
+  await $.command.run(run('compact'))
+  await clock.advance(300)
+  await clock.settle()
+  report = ((await $.command.run(run('doctor'))) as { text: string }).text
+  expect(report).toContain('compactions 1 auto, 2 manual')
+})
+
+test('session.compact with PRESERVE_MARK does not double-count compactionsManual', async ($, on) => {
+  engine(on)
+  mock.store(on)
+  on('session.compact', () => ({ messages: [{ role: 'user' as const, text: 'Summary', toolUses: [] }], tokensBefore: 150_000, tokensAfter: 30_000 }))
+  await $.session.start({ ...START, surface: 'desktop' })
+
+  await $.session.compact({ trigger: 'manual', instructions: `${PRESERVE_MARK}\nKeep details`, messages: transcript })
+  const report = ((await $.command.run(run('doctor'))) as { text: string }).text
+  expect(report).toContain('compactions 0 auto, 0 manual')
+  expect(typeof toSnapshot).toBe('function')
+})
+
+test('F4: git-enriched handoff and preserveOf include branch, revision, dirty files and diff summary', async ($, on) => {
+  resetCaps()
+  engine(on)
+  mock.store(on)
+  const written: { path: string; text: string }[] = []
+  on('fs.write', (_$, e) => {
+    written.push(e)
+    return { value: undefined }
+  })
+  on('ui.copy', () => ({ value: { isCopied: true } }))
+  on('vcs.detect', (_$, e) => ({ vcs: 'git', root: e.path, mainRoot: e.path, branch: 'feat/handoff-v2', revision: '0123456789abcdef1234', defaultBranch: 'main', remote: null }))
+  on('vcs.status', () => ({
+    changes: [
+      { path: 'scripts/gen.ts', state: 'modified' },
+      { path: 'src/new.ts', state: 'untracked' },
+    ],
+    unpublished: 1,
+  }))
+  on('vcs.diff', () => ({
+    base: 'head',
+    files: [
+      { path: 'scripts/gen.ts', renamedFrom: null, added: 12, removed: 3, isBinary: false, isUntracked: false },
+      { path: 'src/fetch.ts', renamedFrom: null, added: 4, removed: 1, isBinary: false, isUntracked: false },
+    ],
+  }))
+
+  let compactInstructions = ''
+  on('session.compact', (_$, e) => {
+    compactInstructions = e.instructions ?? ''
+    return { messages: [{ role: 'user' as const, text: 'Summary', toolUses: [] }], tokensBefore: 120_000, tokensAfter: 20_000 }
+  })
+
+  await $.session.start(START)
+  await $.command.run(run('handoff'))
+  const note = written.find(w => slashed(w.path).endsWith(HANDOFF))?.text ?? ''
+  expect(note).toContain('## Git state')
+  expect(note).toContain('- Branch: feat/handoff-v2')
+  expect(note).toContain('- Revision: 0123456789ab')
+  expect(note).toContain('- Diff: +16/-4 lines across 2 files')
+  expect(note).toContain('- scripts/gen.ts (modified)')
+  expect(note).toContain('- src/new.ts (untracked)')
+  expect(((await $.command.run(run('doctor'))) as { text: string }).text).toContain('vcs ok')
+
+  await $.session.compact({ trigger: 'manual', messages: transcript })
+  expect(compactInstructions).toContain('Branch: feat/handoff-v2')
+  expect(compactInstructions).toContain('scripts/gen.ts')
+  expect(compactInstructions).toContain('/repo/src/fetch.ts')
+
+  // Without VCS, handoffOf output keeps no Git state section
+  const plain = handoffOf(transcript, '2026-12-19 14:00')
+  expect(plain).not.toContain('## Git state')
+  expect(preserveOf(transcript, { branch: 'main', revision: 'abc', changes: [{ path: 'a.ts', state: 'modified' }] })).toContain('- a.ts')
+  resetCaps()
+})
+
+test('F4: non-git and unavailable VCS degrade cleanly without failing handoff', async ($, on) => {
+  resetCaps()
+  engine(on)
+  mock.store(on)
+  const written: { path: string; text: string }[] = []
+  on('fs.write', (_$, e) => {
+    written.push(e)
+    return { value: undefined }
+  })
+  on('ui.copy', () => ({ value: { isCopied: true } }))
+
+  // Non-git folder (detect returns null) -> vcs ok, no Git state section
+  let vcsMode: 'none' | 'throw' | 'unknown' = 'none'
+  on('vcs.detect', (_$, e) => {
+    if (vcsMode === 'throw') throw new Error('vcs unsupported')
+    if (vcsMode === 'none') return null
+    return { vcs: 'git', root: e.path, mainRoot: e.path, branch: 'main', revision: 'abcdef123456', defaultBranch: 'main', remote: null }
+  })
+  on('vcs.status', () => ({ unknown: 'untrusted' }))
+  on('vcs.diff', () => ({ unknown: null }))
+  await $.session.start(START)
+  await $.command.run(run('handoff'))
+  expect(written.at(-1)?.text).not.toContain('## Git state')
+  expect(((await $.command.run(run('doctor'))) as { text: string }).text).toContain('vcs ok')
+
+  // Throwing VCS -> vcs unavailable, still writes handoff cleanly
+  vcsMode = 'throw'
+  await $.command.run(run('handoff'))
+  expect(written.at(-1)?.text).not.toContain('## Git state')
+  expect(((await $.command.run(run('doctor'))) as { text: string }).text).toContain('vcs unavailable')
+
+  // Unknown status/diff ({ unknown: null }) -> does not throw
+  vcsMode = 'unknown'
+  await $.command.run(run('handoff'))
+  expect(written.at(-1)?.text).toContain('## Git state')
+  expect(written.at(-1)?.text).toContain('- Branch: main')
+  expect(written.at(-1)?.text).not.toContain('Diff:')
+  resetCaps()
+})
+
+test('F4: .gitignore keeps guards.json committable, and failed .gitignore write falls back to TMPDIR', async ($, on) => {
+  engine(on)
+  mock.store(on)
+  mock.env(on, { TMPDIR: '/var/tmp/sc-test/' })
+  const written: { path: string; text: string }[] = []
+  const copied: string[] = []
+  const ran: string[][] = []
+  let failIgnore = false
+  on('fs.exists', () => ({ value: false }))
+  on('fs.write', (_$, e) => {
+    if (failIgnore && slashed(e.path).endsWith(HANDOFF_IGNORE)) throw new Error('read-only repo')
+    written.push(e)
+    return { value: undefined }
+  })
+  on('ui.copy', (_$, e) => {
+    copied.push(e.text)
+    return { value: { isCopied: true } }
+  })
+  on('process.run', (_$, e) => {
+    ran.push([...e.argv])
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+
+  await $.session.start(START)
+  await $.command.run(run('handoff'))
+  const ignore = written.find(w => slashed(w.path).endsWith(HANDOFF_IGNORE))?.text ?? ''
+  expect(ignore).toContain('*')
+  expect(ignore).toContain('!guards.json')
+  expect(ran.some(argv => argv[0] === 'chmod' && argv[1] === '600' && slashed(argv[2] ?? '').endsWith(HANDOFF))).toBe(true)
+
+  // Now fail .gitignore write -> must NOT write handoff.md inside the repo
+  written.length = 0
+  copied.length = 0
+  failIgnore = true
+  const res = (await $.command.run(run('handoff'))) as { text: string }
+  expect(written.some(w => slashed(w.path).endsWith(HANDOFF))).toBe(false)
+  const tmpWrite = written.find(w => slashed(w.path).endsWith('/var/tmp/sc-test/cc-side-context-handoff--tmp.md'))
+  expect(tmpWrite?.text).toContain('## Goal')
+  expect(copied[0]).toBe('Read @/var/tmp/sc-test/cc-side-context-handoff--tmp.md and continue from the next step.')
+  expect(res.text).toContain('/var/tmp/sc-test/cc-side-context-handoff--tmp.md')
+  expect(res.text).toContain('.gitignore')
+})
+
+test('F4: pressing w shows inline pane confirm without AskUserQuestion and falls back cleanly on decline or failure', async ($, on) => {
+  resetCaps()
+  const { clock, toasts } = engine(on)
+  mock.store(on)
+  const loaded: object[] = []
+  const filled: { text: string; mode?: string }[] = []
+  let askCalled = false
+  let failLoad = false
+
+  on('fs.write', () => ({ value: undefined }))
+  on('ui.copy', () => ({ value: { isCopied: true } }))
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+  on('tool.call', { tool: 'AskUserQuestion' }, () => {
+    askCalled = true
+    throw new Error('AskUserQuestion must not be called')
+  })
+  on('session.load', (_$, e, next) => {
+    if (failLoad) return { skip: 'load unsupported' }
+    loaded.push(e)
+    return next(e)
+  })
+  on('prompt.fill', (_$, e) => {
+    filled.push({ text: e.text, mode: e.mode })
+    return { isFilled: true, text: e.text, cursor: e.text.length }
+  })
+
+  await $.session.start(START)
+  await $.command.run(run('on'))
+  const pane = await mount($)
+  await clock.settle()
+
+  // Press w -> inline confirmation appears inside the pane (no AskUserQuestion!)
+  await pane.press({ key: 'handoff' })
+  await clock.settle()
+  expect(askCalled).toBe(false)
+  expect(toasts.at(-1)).toBe('Handoff saved (copied) — confirm in the pane to start a fresh session')
+  let drawn = JSON.stringify(await pane.drawn())
+  expect(drawn).toContain('Handoff saved (copied). Start fresh?')
+  expect(drawn).toContain('handoff-fresh')
+  expect(drawn).toContain('handoff-keep')
+
+  // Pressing handoff-keep dismisses the confirmation cleanly without rotating
+  await pane.press({ key: 'handoff-keep' })
+  await clock.settle()
+  expect(loaded.length).toBe(0)
+  expect(toasts.at(-1)).toBe('Handoff saved · /clear, then paste (copied)')
+  expect(JSON.stringify(await pane.drawn())).not.toContain('handoff-fresh')
+
+  // Pressing handoff -> handoff-fresh calls session.load({ messages: [] })
+  await pane.press({ key: 'handoff' })
+  await clock.settle()
+  await pane.press({ key: 'handoff-fresh' })
+  await clock.settle()
+  expect(loaded).toEqual([{ messages: [] }])
+  expect(toasts.at(-1)).toBe('Handoff saved · /clear, then paste (copied)')
+  let doctor = ((await $.command.run(run('doctor'))) as { text: string }).text
+  expect(doctor).not.toContain('uiAsk')
+  expect(doctor).toContain('sessionLoad unavailable')
+  expect(doctor).toContain('handoffs 2 (0 rotated)')
+
+  // session.load returns { skip } -> does not increment handoffsRotated, fallback toast, records reason
+  failLoad = true
+  await pane.press({ key: 'handoff' })
+  await clock.settle()
+  await pane.press({ key: 'handoff-fresh' })
+  await clock.settle()
+  expect(toasts.at(-1)).toBe('Handoff saved · /clear, then paste (copied)')
+  doctor = ((await $.command.run(run('doctor'))) as { text: string }).text
+  expect(doctor).toContain('sessionLoad unavailable (load unsupported)')
+  expect(doctor).toContain('handoffs 3 (0 rotated)')
+  expect(askCalled).toBe(false)
+
+  // Direct rotation (omitting setConfirm, as /side-context handoff rotate does) -> session.load + prompt.fill + handoffsRotated++
+  resetCaps()
+  const rotLoaded: object[] = []
+  const rotFilled: object[] = []
+  const rotToasts: string[] = []
+  const rotStore = new Map<string, unknown>()
+  const rotEngine = {
+    session: {
+      messages: async () => transcript,
+      id: async () => 's1',
+      redact: async (t: string) => t,
+      load: async (args: object) => {
+        rotLoaded.push(args)
+        return { id: 'fresh-1' }
+      },
+    },
+    vcs: { detect: async () => null },
+    clock: { now: async () => 1_000_000 },
+    fs: {
+      exists: async () => true,
+      read: async () => '',
+      write: async () => undefined,
+    },
+    process: { run: async () => ({ exitCode: 0, stdout: '', stderr: '' }) },
+    store: {
+      get: async (k: string) => rotStore.get(k),
+      set: async (k: string, v: unknown) => {
+        rotStore.set(k, v)
+      },
+    },
+    ui: {
+      copy: async () => ({ isCopied: true }),
+      ask: async () => {
+        throw new Error('ui.ask must never be called')
+      },
+      toast: (text: string) => {
+        rotToasts.push(text)
+      },
+    },
+    prompt: {
+      fill: async (args: object) => {
+        rotFilled.push(args)
+        return { isFilled: true }
+      },
+    },
+  } as never
+  await handoffPressed(rotEngine, async () => viewLive(viewSnapshot()))
+  expect(rotLoaded).toEqual([{ messages: [] }])
+  expect(rotFilled).toEqual([{ text: RESUME, mode: 'replace' }])
+  expect(rotToasts).toEqual(['Fresh session ready — press Enter to continue from handoff'])
+  expect(getCaps().sessionLoad).toBe('ok')
+  expect(getCaps().promptFill).toBe('ok')
+  expect(await readMetrics(rotEngine)).toMatchObject({ handoffsRun: 1, handoffsRotated: 1 })
+  resetCaps()
+})
+
+test('F3: terminal 1h cache alarm waits until T-3m, fires once, and counts saved on prompt.submit', async ($, on) => {
+  resetCaps()
+  resetCacheAlarm()
+  const { clock } = engine(on, big)
+  mock.store(on)
+  const notices: { text: string; key?: string; delayMs?: number; untilBack?: boolean; title?: string }[] = []
+  on('ui.notify', (_$, e) => {
+    notices.push({ text: e.text, key: e.key, delayMs: e.delayMs, untilBack: e.untilBack, title: e.title })
+    return { value: { isSent: true, channel: 'iterm2' } }
+  })
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+
+  await $.session.start(START)
+  await clock.settle()
+  await $.turn.complete(turn)
+  await clock.settle()
+
+  // Must NEVER fire immediately on terminal
+  expect(notices).toEqual([])
+
+  // 56m elapsed: still before T-3m (57m)
+  await clock.advance(56 * 60_000)
+  expect(notices).toEqual([])
+
+  // 57m elapsed: fires ONCE with cached token count
+  await clock.advance(1 * 60_000)
+  expect(notices.length).toBe(1)
+  expect(notices[0]?.text).toContain('Prompt cache expires in 3m')
+  expect(notices[0]?.text).toContain('300.0k tokens cached')
+  expect(notices[0]?.text).toContain('full ~300.0k rewrite')
+  expect(notices[0]?.key).toBe(`${CACHE_NOTIFY_KEY}:-tmp:default`)
+  expect(notices[0]?.delayMs).toBeUndefined()
+  expect(((await $.command.run(run('doctor'))) as { text: string }).text).toContain('notify ok')
+
+  // Advancing another minute does not fire again
+  await clock.advance(60_000)
+  expect(notices.length).toBe(1)
+
+  // Replying at 58m (before 60m expiry) counts as saved
+  await $.prompt.submit({ text: 'keep warm', wait: false, origin: { kind: 'user' } } as never)
+  const doctor = ((await $.command.run(run('doctor'))) as { text: string }).text
+  expect(doctor).toContain('cache alarms 1 (1 saved)')
+  resetCacheAlarm()
+  resetCaps()
+})
+
+test('F3: cache alarm cancels before T-3m, skips below 25k tokens, and gates 5m API-key sessions', async ($, on) => {
+  resetCaps()
+  resetCacheAlarm()
+  const current: SessionUsage = { ...big }
+  const { clock } = engine(on, current)
+  mock.store(on)
+  const notices: { text: string; key?: string; delayMs?: number; untilBack?: boolean }[] = []
+  on('ui.notify', (_$, e) => {
+    notices.push({ text: e.text, key: e.key, delayMs: e.delayMs, untilBack: e.untilBack })
+    return { value: { isSent: true, channel: 'iterm2' } }
+  })
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+  on('session.compact', () => ({ messages: [{ role: 'user' as const, text: 'Summary', toolUses: [] }], tokensBefore: 300_000, tokensAfter: 40_000 }))
+
+  await $.session.start(START)
+  await clock.settle()
+
+  // Cancelled by prompt.submit before T-3m
+  await $.turn.complete(turn)
+  await clock.advance(30 * 60_000)
+  await $.prompt.submit({ text: 'early reply', wait: false, origin: { kind: 'user' } } as never)
+  await clock.advance(35 * 60_000)
+  expect(notices).toEqual([])
+
+  // Cancelled by turn.start before T-3m
+  await $.turn.complete(turn)
+  await clock.advance(20 * 60_000)
+  await $.turn.start({ text: 'next', turnId: 't2' })
+  await clock.advance(45 * 60_000)
+  expect(notices).toEqual([])
+
+  // Cancelled by compaction before T-3m
+  await $.turn.complete(turn)
+  await clock.advance(10 * 60_000)
+  await $.session.compact({ trigger: 'manual', messages: transcript })
+  await clock.advance(55 * 60_000)
+  expect(notices).toEqual([])
+
+  // Skipped below 25k tokens
+  current.context = { ...big.context, tokens: CACHE_ALARM_FLOOR - 1 }
+  await $.session.measure({ context: current.context, rateLimits: big.rateLimits, changed: ['context'] })
+  await $.turn.complete(turn)
+  await clock.advance(60 * 60_000)
+  expect(notices).toEqual([])
+
+  // 5m API-key session skipped by default
+  expect(alarmEnabledFor(60 * 60_000, {})).toEqual({ enabled: true, leadMs: LEAD_1H_MS })
+  expect(alarmEnabledFor(60 * 60_000, { cacheNotify: false })).toEqual({ enabled: false, leadMs: LEAD_1H_MS })
+  expect(alarmEnabledFor(5 * 60_000, {})).toEqual({ enabled: false, leadMs: LEAD_5M_MS })
+  expect(alarmEnabledFor(5 * 60_000, { cacheNotify5m: true })).toEqual({ enabled: true, leadMs: LEAD_5M_MS })
+
+  // 5m API-key session fires at T-90s when cacheNotify5m: true
+  let fakeNow = 1_000_000
+  const timers: { at: number; fn: () => void }[] = []
+  const fakeNotices: string[] = []
+  const fakeStore = new Map<string, unknown>()
+  const fakeEngine = {
+    clock: {
+      now: async () => fakeNow,
+      after: (ms: number, fn: () => void) => {
+        timers.push({ at: fakeNow + ms, fn })
+      },
+    },
+    ui: {
+      notify: async (text: string) => {
+        fakeNotices.push(text)
+        return { isSent: true, channel: 'iterm2' }
+      },
+      cancelNotify: async () => ({ isSent: true }),
+    },
+    store: {
+      get: async (k: string) => fakeStore.get(k),
+      set: async (k: string, v: unknown) => {
+        fakeStore.set(k, v)
+      },
+    },
+  } as never
+  const apiLive = viewLive(viewSnapshot({ tokens: 80_000, limits: [] }), { lastReply: fakeNow })
+  expect(effectiveTtlMs(apiLive, {})).toBe(5 * 60_000)
+  await scheduleCacheAlarm(fakeEngine, apiLive, { cacheNotify5m: true }, fakeNow, false)
+  fakeNow += 3 * 60_000
+  await checkCacheAlarmOnTick(fakeEngine, fakeNow)
+  expect(fakeNotices).toEqual([])
+  fakeNow += 30_000
+  for (const t of timers.filter(t => t.at <= fakeNow)) t.fn()
+  await checkCacheAlarmOnTick(fakeEngine, fakeNow)
+  expect(fakeNotices.length).toBe(1)
+  expect(fakeNotices[0]).toContain('Prompt cache expires in 90s')
+  expect(fakeNotices[0]).toContain('80.0k tokens cached')
+  await cancelCacheAlarm(fakeEngine)
+  resetCacheAlarm()
+  resetCaps()
+})
+
+test('F3: desktop surface schedules ui.notify with delayMs and untilBack and cancels on prompt.submit', async ($, on) => {
+  resetCaps()
+  resetCacheAlarm()
+  const { clock } = engine(on, big)
+  mock.store(on)
+  const notices: { text: string; key?: string; delayMs?: number; untilBack?: boolean }[] = []
+  const cancelled: string[] = []
+  on('ui.notify', (_$, e) => {
+    notices.push({ text: e.text, key: e.key, delayMs: e.delayMs, untilBack: e.untilBack })
+    return { value: { isSent: true, channel: 'client' } }
+  })
+  on('ui.cancelNotify', (_$, e) => {
+    cancelled.push(e.key)
+    return { value: { isSent: true } }
+  })
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+
+  await $.session.start({ ...START, surface: 'desktop' })
+  await clock.settle()
+  await $.turn.complete(turn)
+  await clock.settle()
+
+  expect(notices.length).toBe(1)
+  expect(notices[0]?.key).toBe(`${CACHE_NOTIFY_KEY}:-tmp:default`)
+  expect(notices[0]?.untilBack).toBe(true)
+  expect(notices[0]?.delayMs).toBe(57 * 60_000)
+  expect(((await $.command.run(run('doctor'))) as { text: string }).text).toContain('notify ok')
+
+  await $.prompt.submit({ text: 'back now', wait: false, origin: { kind: 'user' } } as never)
+  expect(cancelled).toEqual([`${CACHE_NOTIFY_KEY}:-tmp:default`])
+  expect(((await $.command.run(run('doctor'))) as { text: string }).text).toContain('cancelNotify ok')
+  resetCacheAlarm()
+  resetCaps()
+})
+
+test('Stage 2 fix: PostCompact, session.load({id}), and pane compact() cancel armed cache alarm', async ($, on) => {
+  resetCaps()
+  resetCacheAlarm()
+  const { clock } = engine(on, big)
+  mock.store(on)
+  const notices: string[] = []
+  on('ui.notify', (_$, e) => {
+    notices.push(e.text)
+    return { value: { isSent: true, channel: 'iterm2' } }
+  })
+  on('classic.PostCompact', () => ({}))
+  on('session.compact', () => ({ messages: [{ role: 'user' as const, text: 'Summary', toolUses: [] }], tokensBefore: 300_000, tokensAfter: 40_000 }))
+
+  await $.session.start(START)
+  await clock.settle()
+
+  // 1) classic.PostCompact cancels armed alarm
+  await $.turn.complete(turn)
+  await clock.settle()
+  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'Summary' } as never)
+  await clock.advance(60 * 60_000)
+  expect(notices).toEqual([])
+
+  // 2) pane-initiated compact() cancels armed alarm even before headless /compact fallback
+  await $.turn.complete(turn)
+  await clock.settle()
+  const pane = await mount($)
+  await pane.press({ key: 'compact' })
+  await clock.settle()
+  await clock.advance(60 * 60_000)
+  expect(notices).toEqual([])
+
+  // 3) session.load({ id }) without messages cancels armed alarm (and { skip } leaves it armed)
+  const loadHandlers: ((d: unknown, e: unknown, next: (x: unknown) => Promise<unknown>) => Promise<unknown>)[] = []
+  const fakeOn = (event: string, ...rest: unknown[]) => {
+    if (event === 'session.load') loadHandlers.push(rest.at(-1) as never)
+    return { catch: () => undefined }
+  }
+  register(fakeOn as never, {})
+  const loadHandler = loadHandlers.at(-1)!
+  const cancelledKeys: string[] = []
+  const loadEngine = {
+    clock: { now: async () => 1_000_000, after: () => undefined },
+    ui: {
+      notify: async () => ({ isSent: true, channel: 'client' }),
+      cancelNotify: async (key: string) => {
+        cancelledKeys.push(key)
+        return { isSent: true }
+      },
+    },
+    store: { get: async () => undefined, set: async () => undefined },
+  } as never
+  const bigLive = viewLive(viewSnapshot({ tokens: 100_000, limits: [{ kind: 'five_hour', percent: 10 }] }), { lastReply: 1_000_000 })
+  await scheduleCacheAlarm(loadEngine, bigLive, {}, 1_000_000, true)
+  await loadHandler(loadEngine, { id: 'resumed-1' }, async () => ({ skip: 'blocked' }))
+  expect(cancelledKeys).toEqual([])
+  await loadHandler(loadEngine, { id: 'resumed-1' }, async () => ({ id: 'resumed-1' }))
+  expect(cancelledKeys).toEqual([CACHE_NOTIFY_KEY])
+  resetCacheAlarm()
+  resetCaps()
+})
+
+test('Stage 2 fix: desktop in-flight cancel retracts via cancelNotify and failed notify does not re-fire on tick', async () => {
+  resetCaps()
+  resetCacheAlarm()
+  let now = 1_000_000
+  const cancelled: string[] = []
+  const sentCalls: string[] = []
+  let resolveNotify: ((v: { isSent: boolean; channel: string }) => void) | undefined
+  // Start desktop notify, wait until ui.notify is actually in flight, then cancel BEFORE it resolves
+  let markStarted: (() => void) | undefined
+  const started = new Promise<void>(res => {
+    markStarted = res
+  })
+  const inFlightEngine = {
+    clock: { now: async () => now, after: () => undefined },
+    ui: {
+      notify: (text: string) => {
+        sentCalls.push(text)
+        markStarted?.()
+        return new Promise<{ isSent: boolean; channel: string }>(res => {
+          resolveNotify = res
+        })
+      },
+      cancelNotify: async (key: string) => {
+        cancelled.push(key)
+        return { isSent: true }
+      },
+    },
+    store: { get: async () => undefined, set: async () => undefined },
+  } as never
+  const bigLive = viewLive(viewSnapshot({ tokens: 100_000, limits: [{ kind: 'five_hour', percent: 10 }] }), { lastReply: now })
+
+  const scheduling = scheduleCacheAlarm(inFlightEngine, bigLive, {}, now, true)
+  await started
+  await cancelCacheAlarm(inFlightEngine)
+  expect(cancelled).toEqual([])
+  resolveNotify?.({ isSent: true, channel: 'client' })
+  await scheduling
+  expect(cancelled).toEqual([CACHE_NOTIFY_KEY])
+
+  // Failed desktop notify (isSent: false) -> must NOT fire again on onTick
+  sentCalls.length = 0
+  const failEngine = {
+    clock: { now: async () => now, after: () => undefined },
+    ui: {
+      notify: async (text: string) => {
+        sentCalls.push(text)
+        return { isSent: false, channel: 'client' }
+      },
+      cancelNotify: async () => ({ isSent: true }),
+    },
+    store: { get: async () => undefined, set: async () => undefined },
+  } as never
+  await scheduleCacheAlarm(failEngine, bigLive, {}, now, true)
+  expect(sentCalls.length).toBe(1)
+  now += 58 * 60_000
+  await checkCacheAlarmOnTick(failEngine, now)
+  expect(sentCalls.length).toBe(1)
+
+  // Throwing desktop notify -> must NOT fire again on onTick
+  sentCalls.length = 0
+  const throwEngine = {
+    clock: { now: async () => now, after: () => undefined },
+    ui: {
+      notify: async (text: string) => {
+        sentCalls.push(text)
+        throw new Error('notify unavailable')
+      },
+      cancelNotify: async () => ({ isSent: true }),
+    },
+    store: { get: async () => undefined, set: async () => undefined },
+  } as never
+  const bigLive2 = viewLive(viewSnapshot({ tokens: 100_000, limits: [{ kind: 'five_hour', percent: 10 }] }), { lastReply: now })
+  await scheduleCacheAlarm(throwEngine, bigLive2, {}, now, true)
+  expect(sentCalls.length).toBe(1)
+  now += 58 * 60_000
+  await checkCacheAlarmOnTick(throwEngine, now)
+  expect(sentCalls.length).toBe(1)
+  resetCacheAlarm()
+  resetCaps()
+})
+
+test('F8: Grep, WebFetch and mcp__* guards deny once, allow retry, and Grep honors narrowing', async ($, on) => {
+  const heavyTranscript: SessionMessage[] = [
+    { role: 'user', text: 'Search and fetch', toolUses: [] },
+    {
+      role: 'assistant',
+      text: '',
+      toolUses: [
+        { tool_use_id: 'g1', tool: 'Grep', input: { pattern: 'TODO', path: '/repo/src' }, text: 'x'.repeat(60_000) },
+        { tool_use_id: 'w1', tool: 'WebFetch', input: { url: 'https://Docs.Example.com/api/ref' }, text: 'y'.repeat(50_000) },
+        { tool_use_id: 'm1', tool: 'mcp__github__list_issues', input: { repo: 'acme/app' }, text: 'z'.repeat(40_000) },
+      ],
+    },
+    { role: 'assistant', text: 'done', toolUses: [] },
+  ]
+  const { clock } = engine(on, usage, () => heavyTranscript)
+  mock.store(on)
+  on('tool.call', { tool: 'Grep' }, () => ({ result: { mode: 'content', content: 'ok', numFiles: 0, filenames: [] } }) as never)
+  on('tool.call', { tool: 'WebFetch' }, () => ({ result: { result: 'ok', code: 200, codeText: 'OK', bytes: 2, durationMs: 1, url: 'https://docs.example.com' } }) as never)
+  on('tool.call', { tool: /^mcp__/ }, () => ({ result: { content: [] } }) as never)
+
+  await $.session.start(START)
+  await clock.settle()
+
+  // Guard all three via /side-context guard 1, 2, 3 (each time row 1/2/3 in shownEaters)
+  const g1 = (await $.command.run(run('guard 1'))) as { text: string }
+  expect(g1.text).toContain('Grep')
+  const g2 = (await $.command.run(run('guard 2'))) as { text: string }
+  expect(g2.text).toContain('WebFetch')
+  const g3 = (await $.command.run(run('guard 3'))) as { text: string }
+  expect(g3.text).toContain('github › list_issues')
+
+  // Grep: narrowed calls bypass
+  expect(await $.tool.call({ tool: 'Grep', pattern: 'TODO', path: '/repo/src', head_limit: 20 } as never)).not.toHaveProperty('deny')
+  expect(await $.tool.call({ tool: 'Grep', pattern: 'TODO', path: '/repo/src', output_mode: 'files_with_matches' } as never)).not.toHaveProperty('deny')
+  // Grep: unnarrowed denied once, retry allowed
+  const grepDeny = (await $.tool.call({ tool: 'Grep', pattern: 'TODO', path: '/repo/src' } as never)) as { deny?: string }
+  expect(grepDeny.deny).toContain('head_limit')
+  expect(await $.tool.call({ tool: 'Grep', pattern: 'TODO', path: '/repo/src' } as never)).not.toHaveProperty('deny')
+
+  // WebFetch: hostname matched case-insensitively, denied once, retry allowed
+  const webDeny = (await $.tool.call({ tool: 'WebFetch', url: 'https://docs.example.com/other' } as never)) as { deny?: string }
+  expect(webDeny.deny?.toLowerCase()).toContain('docs.example.com')
+  expect(await $.tool.call({ tool: 'WebFetch', url: 'https://docs.example.com/other' } as never)).not.toHaveProperty('deny')
+
+  // mcp__*: denied once, retry allowed
+  const mcpDeny = (await $.tool.call({ tool: 'mcp__github__list_issues', repo: 'acme/other' } as never)) as { deny?: string }
+  expect(mcpDeny.deny).toContain('github › list_issues')
+  expect(await $.tool.call({ tool: 'mcp__github__list_issues', repo: 'acme/other' } as never)).not.toHaveProperty('deny')
+})
+
+test('F8: pane ] / cycleGuard moves the ▸ target across guardable rows and x guards that row', async ($, on) => {
+  const twoEaters: SessionMessage[] = [
+    { role: 'user', text: 'Read two files', toolUses: [] },
+    {
+      role: 'assistant',
+      text: '',
+      toolUses: [
+        { tool_use_id: 'r1', tool: 'Read', input: { file_path: '/repo/first.ts' }, text: 'a'.repeat(40_000) },
+        { tool_use_id: 'r2', tool: 'Read', input: { file_path: '/repo/second.ts' }, text: 'b'.repeat(24_000) },
+      ],
+    },
+    { role: 'assistant', text: 'done', toolUses: [] },
+  ]
+  const { clock, toasts } = engine(on, usage, () => twoEaters)
+  mock.store(on)
+  await $.session.start(START)
+  const pane = await mount($)
+  await clock.settle()
+
+  let drawn = JSON.stringify(await pane.drawn())
+  expect(drawn).toContain('"key":"cycleGuard"')
+  expect(drawn).toContain('"hotkey":"]"')
+
+  // Cycle from row 1 (first.ts) to row 2 (second.ts), then press x
+  await pane.press({ key: 'cycleGuard' })
+  await clock.settle()
+  await pane.press({ key: 'guard' })
+  await clock.settle()
+  expect(toasts.at(-1)).toContain('second.ts')
+  drawn = JSON.stringify(await pane.drawn())
+  expect(drawn).toContain('second.ts · guarded')
+  // Only 1 unguarded target remains, so cycleGuard hides
+  expect(drawn).not.toContain('"key":"cycleGuard"')
+})
+
+test('F8: repo guards.json merges without expiring, exports repo-relative POSIX paths, and survives guards clear', async ($, on) => {
+  // Unit checks for parseRepoGuards / serializeRepoGuards / isLive
+  const exported = serializeRepoGuards(
+    [
+      { tool: 'Read', key: '/Users/alice/repo/src/big.ts', label: 'src/big.ts', tokens: 12_000, at: 100, hits: 4, source: 'local' },
+      { tool: 'Read', key: '/Users/alice/other/ext.ts', label: 'ext.ts', tokens: 8_000, source: 'local' },
+      { tool: 'Bash', key: 'npm test', label: 'npm test', tokens: 5_000, lastHit: 200, hits: 2 },
+    ],
+    '/Users/alice/repo',
+  )
+  expect(exported).toContain('"key": "src/big.ts"')
+  expect(exported).not.toContain('/Users/alice')
+  expect(exported).not.toContain('"hits"')
+  expect(exported).not.toContain('"at"')
+  const parsed = parseRepoGuards(exported, '/Users/bob/repo')
+  expect(parsed[0]).toMatchObject({ tool: 'Read', key: '/Users/bob/repo/src/big.ts', source: 'repo' })
+  expect(isLive({ ...parsed[0]!, at: 0 }, 365 * 24 * 60 * 60_000)).toBe(true)
+
+  // Integration check
+  const files = new Map<string, string>([
+    [
+      REPO_GUARDS,
+      JSON.stringify({
+        version: 1,
+        guards: [{ tool: 'Read', key: 'src/shared.ts', label: 'src/shared.ts', tokens: 15_000 }],
+      }),
+    ],
+    [HANDOFF_IGNORE, '*\n'],
+  ])
+  engine(on)
+  mock.store(on, {
+    'guards:/tmp': [{ tool: 'Bash', key: 'cat huge.log', label: 'cat huge.log', tokens: 9_000, at: NOW }],
+  })
+  on('fs.read', (_$, e) => {
+    const key = slashed(e.path).endsWith(REPO_GUARDS) ? REPO_GUARDS : slashed(e.path).endsWith(HANDOFF_IGNORE) ? HANDOFF_IGNORE : e.path
+    if (!files.has(key)) throw new Error('ENOENT')
+    return { value: files.get(key)! }
+  })
+  on('fs.write', (_$, e) => {
+    const key = slashed(e.path).endsWith(REPO_GUARDS) ? REPO_GUARDS : slashed(e.path).endsWith(HANDOFF_IGNORE) ? HANDOFF_IGNORE : e.path
+    files.set(key, e.text)
+    return { value: undefined }
+  })
+  on('fs.exists', () => ({ value: true }))
+
+  await $.session.start(START)
+  const list = (await $.command.run(run('guards'))) as { text: string }
+  expect(list.text).toContain('src/shared.ts')
+  expect(list.text).toContain('(repo)')
+  expect(list.text).toContain('cat huge.log')
+
+  let doctor = ((await $.command.run(run('doctor'))) as { text: string }).text
+  expect(doctor).toContain('1 local · 1 repo')
+
+  const exp = (await $.command.run(run('guards export'))) as { text: string }
+  expect(exp.text).toContain('Exported 2 guards')
+  expect(files.get(HANDOFF_IGNORE)).toContain('!guards.json')
+  expect(files.get(HANDOFF_IGNORE)).toContain('*\n')
+  expect(files.get(REPO_GUARDS)).toContain('"src/shared.ts"')
+
+  const cleared = (await $.command.run(run('guards clear'))) as { text: string }
+  expect(cleared.text).toContain('1 repo guard remains')
+  doctor = ((await $.command.run(run('doctor'))) as { text: string }).text
+  expect(doctor).toContain('0 local · 1 repo')
+})
+
+test('F10: ToolResult badge skips small/errored/expanded outputs, respects inlineBadges: false, and dedupes metrics', async ($, on) => {
+  expect(estimateOutput('a'.repeat(20_000))).toBe(HEAVY_TOOL_BADGE_FLOOR)
+  expect(estimateOutput({ stdout: 'b'.repeat(28_000), stderr: '' })).toBe(7_000)
+
+  const { clock } = engine(on)
+  mock.store(on)
+  on('ui.render', { component: 'ToolResult' }, () => ({ type: 'Text', props: {}, children: ['RESULT'] }) as never)
+  await $.session.start(START)
+  await clock.settle()
+
+  const small = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'terminal',
+    component: 'ToolResult',
+    viewport: { columns: 100, rows: 30 },
+    props: { tool_use_id: 'tr-small', tool: 'Read', output: 'short', isErrored: false },
+  } as never)
+  expect(JSON.stringify(await small.drawn())).not.toContain('tok')
+
+  const errored = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'terminal',
+    component: 'ToolResult',
+    viewport: { columns: 100, rows: 30 },
+    props: { tool_use_id: 'tr-err', tool: 'Read', output: 'x'.repeat(24_000), isErrored: true },
+  } as never)
+  expect(JSON.stringify(await errored.drawn())).not.toContain('tok')
+
+  const expanded = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'terminal',
+    component: 'ToolResult',
+    viewport: { columns: 100, rows: 30 },
+    props: { tool_use_id: 'tr-exp', tool: 'Read', output: 'x'.repeat(24_000), isErrored: false, isExpanded: true },
+  } as never)
+  expect(JSON.stringify(await expanded.drawn())).not.toContain('tok')
+
+  const heavy = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'terminal',
+    component: 'ToolResult',
+    viewport: { columns: 100, rows: 30 },
+    props: { tool_use_id: 'tr-big', tool: 'Bash', output: { stdout: 'x'.repeat(24_000), stderr: '' }, isErrored: false },
+  } as never)
+  const heavyDrawn = JSON.stringify(await heavy.drawn())
+  expect(heavyDrawn).toContain('~6.0k tok')
+  expect(heavyDrawn).toContain('of conversation')
+  expect(heavyDrawn).not.toContain('/side-context guard')
+
+  // Remounting same tool_use_id must not double-count badgesShown
+  await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'terminal',
+    component: 'ToolResult',
+    viewport: { columns: 100, rows: 30 },
+    props: { tool_use_id: 'tr-big', tool: 'Bash', output: { stdout: 'x'.repeat(24_000), stderr: '' }, isErrored: false },
+  } as never)
+  await clock.settle()
+  expect(((await $.command.run(run('doctor'))) as { text: string }).text).toContain('badges 1')
+})
+
+test('F10: ToolResult and PromptHint respect inlineBadges: false', { options: { inlineBadges: false } }, async ($, on) => {
+  const { clock } = engine(on, usage, () => [])
+  mock.store(on)
+  const seenTails: (string | undefined)[] = []
+  on('ui.render', { component: 'ToolResult' }, () => ({ type: 'Text', props: {}, children: ['RESULT'] }) as never)
+  on('ui.render', { component: 'PromptHint' }, (_$, e) => {
+    seenTails.push((e.props as { tail?: string }).tail)
+    return { type: 'Text', props: {}, children: ['HINT'] } as never
+  })
+  await $.session.start(START)
+  await clock.settle()
+
+  const heavy = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'terminal',
+    component: 'ToolResult',
+    viewport: { columns: 100, rows: 30 },
+    props: { tool_use_id: 'tr-off', tool: 'Read', output: 'x'.repeat(24_000), isErrored: false },
+  } as never)
+  expect(JSON.stringify(await heavy.drawn())).not.toContain('tok')
+
+  await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'terminal',
+    component: 'PromptHint',
+    viewport: { columns: 100, rows: 30 },
+    props: { isDraft: false, isWorking: false, hint: '? for shortcuts' },
+  } as never)
+  expect(seenTails.at(-1)).toBeUndefined()
+})
+
+test('F10: PromptHint and AbovePrompt strip show Turn-0 setup audit on a fresh heavy session', async ($, on) => {
+  // Unit tests for derivePromptHint priority
+  const heavySetup = viewSnapshot({
+    rows: [
+      { name: 'MCP tools', tokens: 18_000, color: 'suggestion', kind: 'used' },
+      { name: 'Messages', tokens: 500, color: 'claude', kind: 'used' },
+    ],
+  })
+  expect(derivePromptHint({ live: viewLive(heavySetup, { fresh: true }), guards: [], quality: 400_000, paneOpen: true })?.action).toBe('open')
+  expect(
+    derivePromptHint({
+      live: viewLive(viewSnapshot({ tokens: 150_000, compactAt: 167_000 }), { fresh: false }),
+      guards: [],
+      quality: 400_000,
+      paneOpen: false,
+    })?.action,
+  ).toBe('compact')
+  expect(
+    derivePromptHint({
+      live: viewLive(viewSnapshot({ tokens: 60_000, compactAt: 167_000 }), {
+        fresh: false,
+        eaters: [{ tool: 'Read', target: 'huge.ts', raw: '/repo/huge.ts', tokens: 12_000, count: 1 }],
+      }),
+      guards: [],
+      quality: 400_000,
+      paneOpen: false,
+    })?.action,
+  ).toBe('guard')
+
+  // Integration: fresh session with heavy setup (>=15k, messages <2k)
+  const heavySetupUsage: SessionUsage = {
+    startedAt: 0,
+    rateLimits: [],
+    context: {
+      tokens: 18_500,
+      window: 200_000,
+      percent: 9,
+      breakdown: {
+        ...usage.context.breakdown!,
+        categories: [
+          { name: 'MCP tools', tokens: 18_000, color: 'suggestion', isDeferred: false, kind: 'used' },
+          { name: 'Messages', tokens: 500, color: 'claude', isDeferred: false, kind: 'used' },
+          { name: 'Free space', tokens: 181_500, color: 'subtle', isDeferred: false, kind: 'free' },
+        ],
+        totalTokens: 18_500,
+        maxTokens: 200_000,
+        rawMaxTokens: 200_000,
+        percentage: 9,
+        apiUsage: null,
+        gridRows: [],
+      },
+    },
+  }
+  const { clock } = engine(on, heavySetupUsage, () => [])
+  mock.store(on)
+  const tails: (string | undefined)[] = []
+  on('ui.render', { component: 'PromptHint' }, (_$, e) => {
+    tails.push((e.props as { tail?: string }).tail)
+    return { type: 'Text', props: {}, children: ['HINT'] } as never
+  })
+  on('ui.render', { component: 'AbovePrompt' }, () => ({ type: 'Box', props: {}, children: [] }) as never)
+
+  await $.session.start({ ...START, surface: 'desktop' })
+  await clock.settle()
+
+  // Ignored while drafting or working
+  await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'terminal',
+    component: 'PromptHint',
+    viewport: { columns: 100, rows: 30 },
+    props: { isDraft: true, isWorking: false, hint: 'x' },
+  } as never)
+  await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'terminal',
+    component: 'PromptHint',
+    viewport: { columns: 100, rows: 30 },
+    props: { isDraft: false, isWorking: true, hint: 'x' },
+  } as never)
+  expect(tails).toEqual([undefined, undefined])
+
+  // Shown when idle
+  await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'terminal',
+    component: 'PromptHint',
+    viewport: { columns: 100, rows: 30 },
+    props: { isDraft: false, isWorking: false, hint: '? for shortcuts' },
+  } as never)
+  expect(tails.at(-1)).toContain('Setup 18.0k (MCP tools 18.0k)')
+
+  // Shown in AbovePrompt desktop strip too
+  const band = await strip($, 'desktop')
+  await clock.settle()
+  expect(JSON.stringify(await band.drawn())).toContain('Setup 18.0k (MCP tools 18.0k)')
+})
+
+test('Stage 4 fix: Grep repo guard export/import avoids path leakage and all-skipped export writes nothing', async ($, on) => {
+  const detailed = serializeRepoGuardsDetailed(
+    [
+      {
+        tool: 'Grep',
+        key: 'TODO\u0000/Users/alice/repo/src/sub/app.ts',
+        label: 'TODO in /Users/alice/repo/src/sub/app.ts',
+        tokens: 6_000,
+        source: 'local',
+      },
+      {
+        tool: 'Grep',
+        key: 'FIXME\u0000/Users/alice/other/secret.ts',
+        label: 'FIXME in /Users/alice/other/secret.ts',
+        tokens: 4_000,
+        source: 'local',
+      },
+      {
+        tool: 'Read',
+        key: '/Users/alice/repo/a/b/c.ts',
+        label: '/Users/alice/repo/a/b/c.ts',
+        tokens: 7_000,
+        source: 'local',
+      },
+    ],
+    '/Users/alice/repo',
+  )
+  expect(detailed.count).toBe(2)
+  expect(detailed.skipped).toBe(1)
+  expect(detailed.json).not.toContain('/Users/alice')
+  expect(detailed.json).toContain('"key": "TODO\\u0000src/sub/app.ts"')
+  expect(detailed.json).toContain('"label": "TODO in sub/app.ts"')
+  expect(detailed.json).toContain('"key": "a/b/c.ts"')
+  expect(detailed.json).toContain('"label": "b/c.ts"')
+
+  const imported = parseRepoGuards(detailed.json, '/Users/bob/repo')
+  expect(imported[0]).toMatchObject({
+    tool: 'Grep',
+    key: 'TODO\u0000/Users/bob/repo/src/sub/app.ts',
+    label: 'TODO in sub/app.ts',
+    source: 'repo',
+  })
+  expect(imported[1]).toMatchObject({
+    tool: 'Read',
+    key: '/Users/bob/repo/a/b/c.ts',
+    label: 'b/c.ts',
+    source: 'repo',
+  })
+
+  // Malformed / invalid repo guards.json entries are ignored cleanly
+  expect(parseRepoGuards('{not json', '/repo')).toEqual([])
+  expect(parseRepoGuards(JSON.stringify({ version: 2, guards: [] }), '/repo')).toEqual([])
+  expect(
+    parseRepoGuards(
+      JSON.stringify({
+        version: 1,
+        guards: [
+          { tool: 'Edit', key: 'src/a.ts', tokens: 2_000 },
+          { tool: 'Read', key: '   ', tokens: 2_000 },
+          null,
+        ],
+      }),
+      '/repo',
+    ),
+  ).toEqual([])
+
+  // Export when ALL active guards are out-of-repo local paths: must NOT write guards.json
+  const writes: { path: string; text: string }[] = []
+  engine(on)
+  mock.store(on, {
+    'guards:/tmp': [
+      { tool: 'Read', key: '/Users/alice/outside/notes.md', label: 'notes.md', tokens: 9_000, at: NOW },
+      { tool: 'Grep', key: 'secret\u0000/Users/alice/outside/dir', label: 'secret in dir', tokens: 6_000, at: NOW },
+    ],
+  })
+  on('fs.read', () => {
+    throw new Error('ENOENT')
+  })
+  on('fs.write', (_$, e) => {
+    writes.push(e)
+    return { value: undefined }
+  })
+
+  await $.session.start(START)
+  const exp = (await $.command.run(run('guards export'))) as { text: string }
+  expect(exp.text).toContain('No repo-safe guards eligible to export')
+  expect(exp.text).toContain('2 out-of-repo local paths skipped')
+  expect(writes).toEqual([])
+})
+
+test('Stage 4 fix: estimateOutput handles cyclic objects and WebFetch result fast-path', () => {
+  expect(estimateOutput({ result: 'r'.repeat(24_000), code: 200, url: 'https://example.com' })).toBe(6_000)
+
+  const cyclic: { text: string; self?: unknown; children?: unknown[] } = { text: 'a'.repeat(4_000) }
+  cyclic.self = cyclic
+  cyclic.children = [cyclic]
+  expect(estimateOutput(cyclic)).toBe(1_000)
+
+  const cyclicNoText: { self?: unknown; count: number } = { count: 1 }
+  cyclicNoText.self = cyclicNoText
+  expect(estimateOutput(cyclicNoText)).toBe(0)
+})
+
+test('Stage 4 fix: failed /side-context guard 99 and empty guard do not bump hintsAccepted', async ($, on) => {
+  const bigEater: SessionMessage[] = [
+    { role: 'user', text: 'Read huge file', toolUses: [] },
+    {
+      role: 'assistant',
+      text: '',
+      toolUses: [{ tool_use_id: 'r1', tool: 'Read', input: { file_path: '/repo/huge.ts' }, text: 'x'.repeat(60_000) }],
+    },
+    { role: 'assistant', text: 'done', toolUses: [] },
+  ]
+  const { clock } = engine(on, { ...usage, context: { ...usage.context, tokens: 60_000, percent: 30 } }, () => bigEater)
+  mock.store(on)
+  on('ui.render', { component: 'PromptHint' }, () => ({ type: 'Text', props: {}, children: ['HINT'] }) as never)
+
+  await $.session.start({ ...START, surface: 'desktop' })
+  await clock.settle()
+  // Trigger a guard PromptHint so lastHintAction is 'guard'
+  await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'terminal',
+    component: 'PromptHint',
+    viewport: { columns: 100, rows: 30 },
+    props: { isDraft: false, isWorking: false, hint: '? for shortcuts' },
+  } as never)
+  await clock.settle()
+
+  // Out-of-range guard index must NOT count as hint accepted
+  const bad = (await $.command.run(run('guard 99'))) as { text: string }
+  expect(bad.text).toContain('out of range')
+  let doctor = ((await $.command.run(run('doctor'))) as { text: string }).text
+  expect(doctor).toContain('0 accepted')
+
+  // Valid guard MUST count as hint accepted
+  const good = (await $.command.run(run('guard 1'))) as { text: string }
+  expect(good.text).toContain('Guarded:')
+  await clock.settle()
+  doctor = ((await $.command.run(run('doctor'))) as { text: string }).text
+  expect(doctor).toContain('1 accepted')
+
+  // Re-trigger with nothing left to guard -> guard must NOT bump hintsAccepted
+  const none = (await $.command.run(run('guard'))) as { text: string }
+  expect(none.text).toContain('Nothing to guard yet')
+  doctor = ((await $.command.run(run('doctor'))) as { text: string }).text
+  expect(doctor).toContain('1 accepted')
+})
+
+test('U5: ToolResult badge on terminal and desktop omits bogus guards and binds Guard to exact call', async ($, on) => {
+  const customTranscript: SessionMessage[] = [
+    { role: 'user', text: 'Investigate', toolUses: [] },
+    {
+      role: 'assistant',
+      text: '',
+      toolUses: [
+        { tool_use_id: 'read-big', tool: 'Read', input: { file_path: '/repo/src/huge.ts' }, text: 'x'.repeat(60_000) },
+        { tool_use_id: 'read-ranged', tool: 'Read', input: { file_path: '/repo/src/ranged.ts', offset: 1, limit: 100 }, text: 'r'.repeat(24_000) },
+        { tool_use_id: 'bash-noisy', tool: 'Bash', input: { command: 'npm test' }, text: 'y'.repeat(24_000) },
+        { tool_use_id: 'bash-piped', tool: 'Bash', input: { command: 'npm test | tail -n 50' }, text: 'p'.repeat(24_000) },
+        { tool_use_id: 'agent-call', tool: 'Agent', input: { description: 'Research' }, text: 'z'.repeat(24_000) },
+      ],
+    },
+  ]
+  const { clock } = engine(on, usage, () => customTranscript)
+  mock.store(on)
+  on('ui.render', { component: 'ToolResult' }, () => ({ type: 'Text', props: {}, children: ['RESULT'] }) as never)
+  // rawOf must not treat narrowed Read calls as whole-file guard targets
+  expect(rawOf({ tool: 'Read', input: { file_path: '/repo/src/ranged.ts', offset: 1, limit: 100 } })).toBe('')
+  expect(rawOf({ tool: 'Read', input: { file_path: '/repo/src/ranged.ts', pages: '1-5' } })).toBe('')
+  expect(rawOf({ tool: 'Read', input: { file_path: '/repo/src/huge.ts' } })).toBe('/repo/src/huge.ts')
+
+  await $.session.start(START)
+  await clock.settle()
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    // Unguardable tool (Agent): shows token count + % of conversation, NO Guard button, NO bogus text
+    const agent = await $.ui.mount({
+      plugin: 'cc-side-context',
+      surface,
+      component: 'ToolResult',
+      viewport: { columns: 100, rows: 30 },
+      props: { tool_use_id: 'agent-call', tool: 'Agent', output: 'z'.repeat(24_000), isErrored: false },
+    } as never)
+    const agentDrawn = JSON.stringify(await agent.drawn())
+    expect(agentDrawn).toContain('~6.0k tok (9% of conversation)')
+    expect(agentDrawn).not.toContain('"label":"Guard"')
+    expect(agentDrawn).not.toContain('/side-context guard')
+    await agent.unmount()
+
+    // Ranged Read: unguardable, no Guard button
+    const ranged = await $.ui.mount({
+      plugin: 'cc-side-context',
+      surface,
+      component: 'ToolResult',
+      viewport: { columns: 100, rows: 30 },
+      props: { tool_use_id: 'read-ranged', tool: 'Read', output: 'r'.repeat(24_000), isErrored: false },
+    } as never)
+    const rangedDrawn = JSON.stringify(await ranged.drawn())
+    expect(rangedDrawn).toContain('~6.0k tok (9% of conversation)')
+    expect(rangedDrawn).not.toContain('"label":"Guard"')
+    await ranged.unmount()
+
+    // Already-narrowed Bash pipe: no Guard button
+    const piped = await $.ui.mount({
+      plugin: 'cc-side-context',
+      surface,
+      component: 'ToolResult',
+      viewport: { columns: 100, rows: 30 },
+      props: { tool_use_id: 'bash-piped', tool: 'Bash', output: { stdout: 'p'.repeat(24_000), stderr: '' }, isErrored: false },
+    } as never)
+    const pipedDrawn = JSON.stringify(await piped.drawn())
+    expect(pipedDrawn).not.toContain('"label":"Guard"')
+    await piped.unmount()
+  }
+
+  // Click Guard on Bash (NOT row #1 which is Read huge.ts!) on desktop, then verify terminal renders ✓ guarded
+  const bashDesktop = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'ToolResult',
+    viewport: { columns: 100, rows: 30 },
+    props: { tool_use_id: 'bash-noisy', tool: 'Bash', output: { stdout: 'y'.repeat(24_000), stderr: '' }, isErrored: false },
+  } as never)
+  const bashDesktopDrawn = JSON.stringify(await bashDesktop.drawn())
+  expect(bashDesktopDrawn).toContain('"label":"Guard"')
+  expect(bashDesktopDrawn).toContain('"variant":"secondary"')
+  await bashDesktop.press({ key: 'guard-tr-bash-noisy' })
+  await clock.settle()
+  const bashDesktopAfter = JSON.stringify(await bashDesktop.drawn())
+  expect(bashDesktopAfter).toContain('✓ guarded')
+  expect(bashDesktopAfter).not.toContain('"label":"Guard"')
+  await bashDesktop.unmount()
+
+  // Verify the guarded target is Bash npm test, NOT Read src/huge.ts
+  const list = ((await $.command.run(run('guards'))) as { text: string }).text
+  expect(list).toContain('1. Bash npm test')
+  expect(list).not.toContain('huge.ts')
+
+  // Terminal surface shows ✓ guarded for bash-noisy and plain Guard button for read-big
+  const bashTerm = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'terminal',
+    component: 'ToolResult',
+    viewport: { columns: 100, rows: 30 },
+    props: { tool_use_id: 'bash-noisy', tool: 'Bash', output: { stdout: 'y'.repeat(24_000), stderr: '' }, isErrored: false },
+  } as never)
+  expect(JSON.stringify(await bashTerm.drawn())).toContain('✓ guarded')
+  await bashTerm.unmount()
+
+  const readTerm = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'terminal',
+    component: 'ToolResult',
+    viewport: { columns: 100, rows: 30 },
+    props: { tool_use_id: 'read-big', tool: 'Read', output: 'x'.repeat(60_000), isErrored: false },
+  } as never)
+  const readTermDrawn = JSON.stringify(await readTerm.drawn())
+  expect(readTermDrawn).toContain('"label":"Guard"')
+  expect(readTermDrawn).toContain('"plain":true')
+  await readTerm.press({ key: 'guard-tr-read-big' })
+  await clock.settle()
+  expect(JSON.stringify(await readTerm.drawn())).toContain('✓ guarded')
+  await readTerm.unmount()
+})
+
+test('U5: /side-context guards numbers rows and unguard removes local guards while preserving repo guards', async ($, on) => {
+  const { clock } = engine(on)
+  mock.store(on, {
+    'guards:/tmp': [
+      { tool: 'Read', key: '/repo/src/a.ts', label: 'src/a.ts', tokens: 9_000, at: 1_000_000 },
+      { tool: 'Bash', key: 'npm test', label: 'npm test', tokens: 6_000, at: 1_000_000 },
+    ],
+  })
+  on('fs.read', (_$, e) =>
+    slashed(e.path).endsWith(REPO_GUARDS)
+      ? {
+          value: JSON.stringify({
+            version: 1,
+            guards: [{ tool: 'Read', key: 'src/shared.ts', label: 'src/shared.ts', tokens: 12_000 }],
+          }),
+        }
+      : { value: '' },
+  )
+  await $.session.start(START)
+  await clock.settle()
+
+  const listed = ((await $.command.run(run('guards'))) as { text: string }).text
+  expect(listed).toContain('1. Read src/a.ts')
+  expect(listed).toContain('2. Bash npm test')
+  expect(listed).toContain('3. Read src/shared.ts')
+  expect(listed).toContain('(repo)')
+
+  // Removing repo guard must fail cleanly without deleting it
+  const repoTry = ((await $.command.run(run('unguard 3'))) as { text: string }).text
+  expect(repoTry).toContain('Cannot remove repo guard')
+  expect(repoTry).toContain(REPO_GUARDS)
+
+  // Ambiguous substring reports matching indices
+  const ambig = ((await $.command.run(run('unguard Read'))) as { text: string }).text
+  expect(ambig).toContain('Multiple guards match')
+
+  // Remove by case-insensitive substring
+  const rmName = ((await $.command.run(run('unguard NPM TEST'))) as { text: string }).text
+  expect(rmName).toContain('Removed guard: Bash npm test.')
+
+  // Remove by 1-based index
+  const rmIdx = ((await $.command.run(run('unguard 1'))) as { text: string }).text
+  expect(rmIdx).toContain('Removed guard: Read src/a.ts.')
+
+  const after = ((await $.command.run(run('guards'))) as { text: string }).text
+  expect(after).toContain('1. Read src/shared.ts')
+  expect(after).not.toContain('src/a.ts')
+  expect(after).not.toContain('npm test')
+  expect(((await $.command.run(run('help'))) as { text: string }).text).toContain('unguard <n|name>')
+})
+
+test('U5: worktree mainRoot shares local guards, cache notify scopes key/title/savings, and stats/doctor show honest ledger', async ($, on) => {
+  resetCaps()
+  resetCacheAlarm()
+  const { clock } = engine(on, big)
+  mock.store(on, {
+    'guards:/repo-main': [{ tool: 'Read', key: '/repo-main/big.ts', label: 'big.ts', tokens: 12_000, at: 1_000_000 }],
+    metrics: { hintsDismissed: 99, spillsCount: 2, spilledTokensSaved: 46_600, cacheRewriteTokensSaved: -5 },
+  })
+  on('session.id', () => ({ value: 'abcdef12-3456-7890' }))
+  on('vcs.detect', (_$, e) => ({ vcs: 'git', root: e.path, mainRoot: '/repo-main', branch: 'feat/u5', revision: 'deadbeef1234', defaultBranch: 'main', remote: null }))
+  on('vcs.status', () => ({ changes: [], unpublished: 0 }))
+  on('vcs.diff', () => ({ base: 'head', files: [] }))
+  on('ui.copy', () => ({ value: { isCopied: true } }))
+  const notices: { text: string; key?: string; title?: string }[] = []
+  on('ui.notify', (_$, e) => {
+    notices.push({ text: e.text, key: e.key, title: e.title })
+    return { value: { isSent: true, channel: 'iterm2' } }
+  })
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+
+  await $.session.start(START)
+  await clock.settle()
+
+  // Worktree shares local guards from mainRoot
+  expect(((await $.command.run(run('guards'))) as { text: string }).text).toContain('1. Read big.ts')
+
+  // Cache notify uses session/project-scoped key & project+branch title & honest rewrite math
+  await $.turn.complete(turn)
+  await clock.advance(57 * 60_000)
+  expect(notices.length).toBe(1)
+  expect(notices[0]?.key).toBe(`${CACHE_NOTIFY_KEY}:-tmp:abcdef12`)
+  expect(notices[0]?.title).toBe('cc-side-context · tmp (feat/u5)')
+  expect(notices[0]?.text).toContain('full ~300.0k rewrite')
+
+  // Replying before expiry records cacheRewriteTokensSaved
+  await $.prompt.submit({ text: 'keep warm', wait: false, origin: { kind: 'user' } } as never)
+  await clock.settle()
+
+  // Doctor drops dead hintsDismissed, sanitizes negative cacheRewriteTokensSaved, and shows saved ledger
+  const doctor = ((await $.command.run(run('doctor'))) as { text: string }).text
+  expect(doctor).not.toContain('dismissed')
+  expect(doctor).toContain('spills 2')
+  expect(doctor).toContain('~300.0k cache')
+  expect(doctor).toContain('~46.6k spilled')
+
+  // Stats shows honest Saved (est.) line
+  const stats = ((await $.command.run(run('stats'))) as { text: string }).text
+  expect(stats).toContain('Saved (est.)')
+  expect(stats).toContain('~300.0k cache rewrites avoided')
+  expect(stats).toContain('~46.6k spilled')
+  resetCacheAlarm()
+  resetCaps()
+})
+
+test('U5: branch-scoped handoff copy, handoff rotate, modern TaskCreate/TaskUpdate openTasks, and short closing answer context', async ($, on) => {
+  const { clock } = engine(on)
+  mock.store(on)
+  const written: { path: string; text: string }[] = []
+  let askCalled = false
+  const rotLoaded: object[] = []
+  on('fs.exists', () => ({ value: true }))
+  on('fs.read', () => ({ value: '' }))
+  on('fs.write', (_$, e) => {
+    written.push(e)
+    return { value: undefined }
+  })
+  on('ui.copy', () => ({ value: { isCopied: true } }))
+  on('vcs.detect', (_$, e) => ({ vcs: 'git', root: e.path, mainRoot: e.path, branch: 'feat/my branch', revision: '1234567890ab', defaultBranch: 'main', remote: null }))
+  on('vcs.status', () => ({ changes: [], unpublished: 0 }))
+  on('vcs.diff', () => ({ base: 'head', files: [] }))
+  on('session.load', (_$, e) => {
+    rotLoaded.push(e)
+    return { skip: 'load unsupported' }
+  })
+  on('tool.call', { tool: 'AskUserQuestion' }, () => {
+    askCalled = true
+    throw new Error('AskUserQuestion must not be called')
+  })
+
+  expect(safeBranchSlug('feat/my branch')).toBe('feat-my-branch')
+
+  // Modern TaskCreate/TaskUpdate extraction
+  const taskMsgs: SessionMessage[] = [
+    { role: 'user', text: 'Ship v0.14', toolUses: [] },
+    {
+      role: 'assistant',
+      text: '',
+      toolUses: [
+        { tool_use_id: 'c1', tool: 'TaskCreate', input: { subject: 'Fix badges' }, text: 'Task #1 created' },
+        { tool_use_id: 'c2', tool: 'TaskCreate', input: { subject: 'Add unguard' }, text: 'Task #2 created' },
+        { tool_use_id: 'c3', tool: 'TaskCreate', input: { subject: 'Old task' }, text: 'Task #3 created' },
+        { tool_use_id: 'u1', tool: 'TaskUpdate', input: { taskId: '1', status: 'completed' }, text: 'ok' },
+        { tool_use_id: 'u2', tool: 'TaskUpdate', input: { taskId: '2', status: 'in_progress' }, text: 'ok' },
+        { tool_use_id: 'u3', tool: 'TaskUpdate', input: { taskId: '3', status: 'deleted' }, text: 'ok' },
+      ],
+    },
+  ]
+  expect(openTasks(taskMsgs)).toEqual(['Add unguard (in progress)'])
+
+  // Short closing assistant text preserves previous substantive assistant message tail
+  const longPrev = `Implemented the cache ledger carefully. ${'Detail '.repeat(40)}Ready for verification.`
+  const handoffText = handoffOf(
+    [
+      { role: 'user', text: 'Finish Stage A', toolUses: [] },
+      { role: 'assistant', text: longPrev, toolUses: [] },
+      { role: 'assistant', text: 'Tests pass.', toolUses: [] },
+    ],
+    '2026-12-19 15:45',
+  )
+  expect(handoffText).toContain('Ready for verification.')
+  expect(handoffText).toContain('Tests pass.')
+
+  // Branch-scoped handoff copy written alongside handoff.md
+  await $.session.start(START)
+  await $.command.run(run('handoff'))
+  expect(written.some(w => slashed(w.path).endsWith(HANDOFF))).toBe(true)
+  expect(written.some(w => slashed(w.path).endsWith('.claude/side-context/handoffs/feat-my-branch.md'))).toBe(true)
+
+  // /side-context handoff rotate schedules direct rotation after 250ms (no AskUserQuestion)
+  const rotRes = ((await $.command.run(run('handoff rotate'))) as { text: string }).text
+  expect(rotRes).toContain('Writing handoff')
+  expect(rotLoaded.length).toBe(0)
+  await clock.advance(300)
+  await clock.settle()
+  expect(rotLoaded).toEqual([{ messages: [] }])
+  expect(askCalled).toBe(false)
+})
+
+test('U5: metrics sanitize drops legacy hintsDismissed and initializes honest savings fields', async () => {
+  const mem = new Map<string, unknown>([
+    ['metrics', { hintsDismissed: 12, badgesShown: 3, spillsCount: 'bad', spilledTokensSaved: -10, cacheRewriteTokensSaved: 1500 }],
+  ])
+  const fake = {
+    store: {
+      get: async (k: string) => mem.get(k),
+      set: async (k: string, v: unknown) => {
+        mem.set(k, v)
+      },
+    },
+  } as never
+  const m = await readMetrics(fake)
+  expect('hintsDismissed' in (m as Record<string, unknown>)).toBe(false)
+  expect(m.badgesShown).toBe(3)
+  expect(m.spillsCount).toBe(0)
+  expect(m.spilledTokensSaved).toBe(0)
+  expect(m.cacheRewriteTokensSaved).toBe(1500)
+  await bumpMetric(fake, 'spillsCount', 1)
+  await bumpMetric(fake, 'spilledTokensSaved', 4000)
+  expect(await readMetrics(fake)).toMatchObject({ spillsCount: 1, spilledTokensSaved: 4000, cacheRewriteTokensSaved: 1500 })
+})
+
+test('Stage A fixes: alarm cancel race, worktree guard migration/rebasing, EaterIndex raw promotion, and safeBranchSlug', async ($, on) => {
+  resetCaps()
+  resetCacheAlarm()
+
+  // 1. safeBranchSlug strips leading/trailing dots and dashes
+  expect(safeBranchSlug('.')).toBe('branch')
+  expect(safeBranchSlug('..')).toBe('branch')
+  expect(safeBranchSlug('---')).toBe('branch')
+  expect(safeBranchSlug('.feat/x.')).toBe('feat-x')
+  expect(safeBranchSlug('a'.repeat(63) + '..z')).toBe('a'.repeat(63))
+
+  // 2. EaterIndex: narrowed Read followed by whole-file Read promotes raw only on the whole-file call
+  const idx = new EaterIndex()
+  const narrowedMsg: SessionMessage = {
+    role: 'assistant',
+    text: '',
+    toolUses: [{ tool_use_id: 'r1', tool: 'Read', input: { file_path: '/repo/src/big.ts', offset: 1, limit: 50 }, text: 'a'.repeat(6_000) }],
+  }
+  idx.update([narrowedMsg], '/repo')
+  expect(idx.top(5)[0]?.raw).toBeUndefined()
+  const wholeMsg: SessionMessage = {
+    role: 'assistant',
+    text: '',
+    toolUses: [{ tool_use_id: 'r2', tool: 'Read', input: { file_path: '/repo/src/big.ts' }, text: 'b'.repeat(6_000) }],
+  }
+  idx.update([narrowedMsg, wholeMsg], '/repo')
+  expect(idx.top(5)[0]?.raw).toBe('/repo/src/big.ts')
+
+  // 3. rebaseGuardPaths rebases Read and Grep paths cleanly without mutating unrelated keys
+  const rebased = rebaseGuardPaths(
+    [
+      { tool: 'Read', key: '/repo-main/big.ts', label: 'big.ts', tokens: 12_000 },
+      { tool: 'Grep', key: 'needle\u0000/repo-main/src', label: 'needle in src', tokens: 8_000 },
+      { tool: 'Read', key: '/repo-main-2/other.ts', label: 'other.ts', tokens: 9_000 },
+      { tool: 'Bash', key: 'npm test', label: 'npm test', tokens: 7_000 },
+    ],
+    '/repo-main',
+    '/worktree',
+  )
+  expect(rebased.map(g => g.key)).toEqual(['/worktree/big.ts', 'needle\u0000/worktree/src', '/repo-main-2/other.ts', 'npm test'])
+
+  // 4. scheduleCacheAlarm cancelled while vcs.detect is still pending schedules nothing
+  let releaseVcs!: () => void
+  const vcsGate = new Promise<void>(resolve => {
+    releaseVcs = resolve
+  })
+  const notices: string[] = []
+  const fakeAlarmEngine = {
+    session: {
+      cwd: async () => '/worktree',
+      id: async () => 'sess-12345678',
+    },
+    vcs: {
+      detect: async () => {
+        await vcsGate
+        return { vcs: 'git', root: '/worktree', mainRoot: '/repo-main', branch: 'feat/race', revision: 'abc', defaultBranch: 'main', remote: null }
+      },
+    },
+    clock: {
+      now: async () => 1_000_000,
+      after: () => {
+        notices.push('after')
+      },
+    },
+    ui: {
+      notify: async (msg: string) => {
+        notices.push(msg)
+        return { isSent: true, channel: 'desktop' }
+      },
+      cancelNotify: async () => ({ isSent: true }),
+    },
+    store: { get: async () => undefined, set: async () => undefined },
+  } as never
+  const alarmLive: Live = {
+    snapshot: toSnapshot(big.context, 'summary', 1_000_000, big),
+    delta: 0,
+    last: 300_000,
+    history: [300_000],
+    eaters: [],
+    lastReply: 1_000_000,
+    warned: { cold: false, quality: false },
+    stats: { peak: 300_000, compactions: 0, colds: 0 },
+    scale: 1,
+    exactAt: null,
+    memo: { summaries: [] },
+    fresh: false,
+    seed: null,
+  }
+  const scheduling = scheduleCacheAlarm(fakeAlarmEngine, alarmLive, {}, 1_000_000, true)
+  await Promise.resolve()
+  await cancelCacheAlarm(fakeAlarmEngine)
+  releaseVcs()
+  await scheduling
+  expect(notices).toEqual([])
+  resetCacheAlarm()
+
+  // 5. Worktree mainRoot migrates legacy guards:${cwd}, denies Read on /worktree/big.ts, and exports as in-repo
+  const { clock } = engine(on, big, () => transcript, undefined, '/worktree')
+  const storeMem = new Map<string, unknown>([
+    ['guards:/repo-main', [{ tool: 'Read', key: '/repo-main/big.ts', label: 'big.ts', tokens: 12_000, at: 1_000_000 }]],
+    ['guards:/worktree', [{ tool: 'Bash', key: 'npm test', label: 'npm test', tokens: 7_000, at: 1_000_000 }]],
+  ])
+  on('store.get', (_$, e) => ({ value: storeMem.get(e.key) }))
+  on('store.set', (_$, e) => {
+    storeMem.set(e.key, e.value)
+    return { value: undefined }
+  })
+  on('store.delete', (_$, e) => {
+    storeMem.delete(e.key)
+    return { value: undefined }
+  })
+  on('vcs.detect', (_$, e) => ({ vcs: 'git', root: e.path, mainRoot: '/repo-main', branch: 'feat/wt', revision: 'abc', defaultBranch: 'main', remote: null }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 60_000, mtimeMs: 0, isLink: false } }))
+  on('fs.read', () => ({ value: 'x'.repeat(60_000) }))
+  let exportedJson = ''
+  on('fs.write', (_$, e) => {
+    if (slashed(e.path).endsWith(REPO_GUARDS)) exportedJson = e.text
+    return { value: undefined }
+  })
+  let readToolCalls = 0
+  on('tool.call', { tool: 'Read' }, () => {
+    readToolCalls++
+    return { result: { content: 'FILE' } } as never
+  })
+
+  await $.session.start({ ...START, cwd: '/worktree' })
+  await clock.settle()
+
+  // Legacy guards:/worktree migrated into guards:/repo-main and deleted
+  expect(storeMem.has('guards:/worktree')).toBe(false)
+  const canonical = (storeMem.get('guards:/repo-main') as { tool: string; key: string }[]) ?? []
+  expect(canonical.some(g => g.tool === 'Read' && g.key === '/repo-main/big.ts')).toBe(true)
+  expect(canonical.some(g => g.tool === 'Bash' && g.key === 'npm test')).toBe(true)
+
+  // Read on /worktree/big.ts is actually denied using the rebased mainRoot guard
+  const deniedRes = await $.tool.call({ tool: 'Read', file_path: '/worktree/big.ts' } as never)
+  expect(JSON.stringify(deniedRes)).toContain('big.ts')
+  expect(JSON.stringify(deniedRes)).toContain('offset/limit')
+  expect(readToolCalls).toBe(0)
+
+  // /side-context guards export recognizes /worktree/big.ts as in-repo
+  const expText = ((await $.command.run(run('guards export'))) as { text: string }).text
+  expect(expText).toContain('Exported 2 guards')
+  expect(exportedJson).toContain('"key": "big.ts"')
+})
+
+test('U4: formatResetIn, deriveRunway, sparklineText, and sparklineSvg helpers', () => {
+  const now = 1_800_000_000_000
+  expect(formatResetIn(undefined, now)).toBe('')
+  expect(formatResetIn('', now)).toBe('')
+  expect(formatResetIn('not-a-date', now)).toBe('')
+  expect(formatResetIn(new Date(now - 5_000).toISOString(), now)).toBe('')
+  expect(formatResetIn(new Date(now + 22 * 60_000).toISOString(), now)).toBe('22m')
+  expect(formatResetIn(String(Math.floor((now + 22 * 60_000) / 1000)), now)).toBe('22m')
+  expect(formatResetIn(String(now + 22 * 60_000), now)).toBe('22m')
+  expect(formatResetIn(new Date(now + 120 * 60_000).toISOString(), now)).toBe('2h')
+  expect(formatResetIn(new Date(now + 135 * 60_000).toISOString(), now)).toBe('2h 15m')
+  expect(formatResetIn(new Date(now + 48 * 3600_000).toISOString(), now)).toBe('2d')
+
+  // Insufficient points -> no noisy runway estimate
+  expect(deriveRunway([50_000, 60_000], 200_000, 60_000)).toEqual({ points: [50_000, 60_000], perTurn: 0, turnsLeft: null })
+
+  // Compaction drop is preserved in sparkline points, ignored for slope calculation
+  const withDrop = deriveRunway([100_000, 200_000, 300_000, 40_000, 50_000, 65_000, 75_000], 125_000, 75_000)
+  expect(withDrop.points).toEqual([100_000, 200_000, 300_000, 40_000, 50_000, 65_000, 75_000])
+  expect(withDrop.perTurn).toBe(10_000) // sorted deltas: [10k, 10k, 15k] -> median 10k
+  expect(withDrop.turnsLeft).toBe(5)
+
+  // At limit returns 0 turns left
+  expect(deriveRunway([150_000, 180_000, 210_000], 200_000, 210_000).turnsLeft).toBe(0)
+
+  // Sparkline text and SVG
+  const text = sparklineText([20_000, 60_000, 120_000, 200_000], 200_000, 10)
+  expect(text.length).toBe(4)
+  expect(text[3]).toBe('█')
+  expect(text[0]).toBe('▁')
+
+  const svg1 = sparklineSvg([40_000, 80_000, 120_000], 200_000, 167_000, 112, 18)
+  const svg2 = sparklineSvg([40_000, 80_000, 120_000], 200_000, 167_000, 112, 18)
+  expect(svg1).toBe(svg2)
+  expect(svg1).toContain('<polyline')
+  expect(svg1).toContain('stroke-dasharray="3,2"')
+  expect(svg1).toContain('#3fa877')
+  expect(sparklineSvg([40_000, 140_000, 190_000], 200_000, 167_000, 112, 18)).toContain('#d0453a')
+})
+
+test('U4: terminal and desktop panes render sparkline, runway, and plan quota reset clock', async ($, on) => {
+  const baseNow = 1_000_000
+  const quotaUsage: SessionUsage = {
+    ...usage,
+    rateLimits: [
+      { kind: 'five_hour', percentUsed: 84, resetsAt: new Date(baseNow + 22 * 60_000).toISOString() },
+      { kind: 'seven_day', percentUsed: 61, resetsAt: new Date(baseNow + 48 * 3600_000).toISOString() },
+    ],
+    context: { ...usage.context, tokens: 80_000, percent: 40 },
+  }
+  const { clock } = engine(on, quotaUsage, () => transcript)
+  await $.session.start(START)
+  await clock.settle()
+
+  // Feed 4 turns of growth: 80k -> 90k -> 100k -> 110k (budget 167k, ~10k/turn -> ~5 turns left)
+  for (const tokens of [90_000, 100_000, 110_000]) {
+    quotaUsage.context = { ...quotaUsage.context, tokens, percent: Math.round((tokens / 200_000) * 100) }
+    await $.session.measure({
+      context: { ...quotaUsage.context, breakdown: undefined },
+      rateLimits: quotaUsage.rateLimits,
+      changed: ['context', 'rateLimits'],
+    })
+  }
+  await clock.settle()
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const pane = await $.ui.mount({
+      plugin: 'cc-side-context',
+      surface,
+      component: 'Pane',
+      requestId: PANE,
+      props: { placement: 'dock', bodyColumns: 52, scroll: { bodyRows: 40 } },
+    } as never)
+    const drawn = JSON.stringify(await pane.drawn())
+    expect(drawn).toContain('+10.0k/turn')
+    expect(drawn).toContain('~5 turns to limit')
+    expect(drawn).toContain('Context growth')
+    expect(drawn).toContain(' · 22m')
+    expect(drawn).toContain(' · 2d')
+    if (surface === 'terminal') {
+      expect(drawn).toMatch(/[▁▂▃▄▅▆▇█]{4}/)
+    } else {
+      expect(drawn).not.toContain('Context trend over')
+      expect(drawn).toContain('<polyline')
+    }
+    await pane.unmount()
+  }
+})
+
+test('U4: AbovePrompt strip parity & cold-cache PromptHint on both terminal and desktop', async ($, on) => {
+  const baseNow = 1_000_000
+  const hotQuotaUsage: SessionUsage = {
+    ...usage,
+    rateLimits: [{ kind: 'five_hour', percentUsed: 86, resetsAt: new Date(baseNow + 79 * 60_000).toISOString() }],
+    context: { ...usage.context, tokens: 80_000, percent: 40 },
+  }
+  const { clock } = engine(on, hotQuotaUsage, () => transcript)
+  on('ui.render', { component: 'AbovePrompt' }, () => ({ type: 'Box', props: {}, children: [] }) as never)
+  on('ui.render', { component: 'PromptHint' }, (_$, e) => ({ type: 'Text', props: {}, children: [e.props.tail ?? ''] }) as never)
+
+  await $.session.start({ ...START, surface: 'desktop' })
+  await clock.settle()
+
+  // Feed 4 turns of growth: 80k -> 95k -> 110k -> 125k (budget 167k, ~15k/turn -> ~2 turns left)
+  for (const tokens of [95_000, 110_000, 125_000]) {
+    hotQuotaUsage.context = { ...hotQuotaUsage.context, tokens, percent: Math.round((tokens / 200_000) * 100) }
+    await $.session.measure({
+      context: { ...hotQuotaUsage.context, breakdown: undefined },
+      rateLimits: hotQuotaUsage.rateLimits,
+      changed: ['context', 'rateLimits'],
+    })
+  }
+  // Finish a turn so prompt cache starts counting down (1h subscription TTL)
+  await $.turn.complete(turn)
+  await clock.settle()
+
+  const desktopBand = await strip($, 'desktop', 140)
+  const termBand = await strip($, 'terminal', 140)
+  await clock.settle()
+
+  // Advance to 3 minutes before 1h cache expires -> expiring pill updates live while pane is closed!
+  await clock.advance(57 * 60_000)
+  await clock.settle()
+  for (const band of [desktopBand, termBand]) {
+    const drawn = JSON.stringify(await band.drawn())
+    expect(drawn).toContain('cache 3m')
+    expect(drawn).toContain('5h 86% · 22m')
+    expect(drawn).toContain('~2 turns')
+  }
+
+  // Advance past cache expiry -> cold cache pill & PromptHint warning
+  await clock.advance(4 * 60_000)
+  await clock.settle()
+  const coldDesktop = JSON.stringify(await desktopBand.drawn())
+  expect(coldDesktop).toContain('cache cold')
+  expect(coldDesktop).not.toContain('w handoff')
+  expect(coldDesktop).toContain('Handoff')
+  const coldTerm = JSON.stringify(await termBand.drawn())
+  expect(coldTerm).toContain('cache cold · w handoff')
+  expect(coldTerm).toContain('handoff')
+
+  // PromptHint cold-cache pre-submit warning (non-blocking)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const hint = await $.ui.mount({
+      plugin: 'cc-side-context',
+      surface,
+      component: 'PromptHint',
+      props: { isDraft: false, isWorking: false, tail: '' },
+    } as never)
+    expect(JSON.stringify(await hint.drawn())).toContain('Cache cold (~125.0k rewrite) · /side-context handoff')
+    await hint.unmount()
+  }
+
+  // Priority check: cold cache hint runs after Turn-0 audit and even when paneOpen is true
+  const baseSnap = toSnapshot(usage.context, 'summary', baseNow, usage)
+  const coldLive = { ...viewLive(baseSnap, { fresh: false }), snapshot: { ...baseSnap, tokens: 50_000 } }
+  expect(
+    derivePromptHint({
+      live: coldLive,
+      guards: [],
+      quality: 400_000,
+      paneOpen: true,
+      cacheEnd: baseNow - 1_000,
+      now: baseNow,
+    })?.tail,
+  ).toContain('Cache cold (~50.0k rewrite)')
+
+  await desktopBand.unmount()
+  await termBand.unmount()
+})
+
+test('Stage B fixes: subdirectory legacy guard migration, relative mainRoot fallback, and backslash rebase normalization', async ($, on) => {
+  // Single set of mocks switched via mutable refs (test harness forbids re-registering after first $ call)
+  let activeStore = new Map<string, unknown>([
+    ['guards:/repo/packages/app', [{ tool: 'Read', key: '/repo/packages/app/src/big.ts', label: 'src/big.ts', tokens: 12_000, at: 1_000_000 }]],
+  ])
+  let activeVcs = { vcs: 'git' as const, root: '/repo', mainRoot: '/repo', branch: 'main', revision: 'abc', defaultBranch: 'main', remote: null }
+  let activeCwd = '/repo/packages/app'
+  const { clock } = engine(on, usage, () => transcript, undefined, '/repo/packages/app')
+  on('store.get', (_$, e) => ({ value: activeStore.get(e.key) }))
+  on('store.set', (_$, e) => {
+    activeStore.set(e.key, e.value)
+    return { value: undefined }
+  })
+  on('store.delete', (_$, e) => {
+    activeStore.delete(e.key)
+    return { value: undefined }
+  })
+  on('vcs.detect', () => activeVcs)
+  // Override session.cwd only via engine's dynamic closure? Use separate tests below for distinct cwds.
+  await $.session.start({ ...START, cwd: activeCwd })
+  await clock.settle()
+  expect(activeStore.has('guards:/repo/packages/app')).toBe(false)
+  const subMigrated = (activeStore.get('guards:/repo') as { tool: string; key: string }[]) ?? []
+  expect(subMigrated.some(g => g.tool === 'Read' && g.key === '/repo/packages/app/src/big.ts')).toBe(true)
+
+  // rebaseGuardPaths normalizes Windows backslash relative separators onto POSIX toRoot
+  const rebased = rebaseGuardPaths(
+    [{ tool: 'Read', key: 'C:\\repo\\packages\\app\\src\\big.ts', label: 'big.ts', tokens: 5_000 }],
+    'C:\\repo',
+    '/posix/main',
+  )
+  expect(rebased[0]?.key).toBe('/posix/main/packages/app/src/big.ts')
+})
+
+test('Stage B fixes: worktree subdirectory migration and relative mainRoot fallback', async ($, on) => {
+  const storeWt = new Map<string, unknown>([
+    ['guards:/worktree/packages/app', [{ tool: 'Read', key: '/worktree/packages/app/src/big.ts', label: 'src/big.ts', tokens: 12_000, at: 1_000_000 }]],
+  ])
+  const { clock } = engine(on, usage, () => transcript, undefined, '/worktree/packages/app')
+  on('store.get', (_$, e) => ({ value: storeWt.get(e.key) }))
+  on('store.set', (_$, e) => {
+    storeWt.set(e.key, e.value)
+    return { value: undefined }
+  })
+  on('store.delete', (_$, e) => {
+    storeWt.delete(e.key)
+    return { value: undefined }
+  })
+  on('vcs.detect', () => ({ vcs: 'git', root: '/worktree', mainRoot: '/repo-main', branch: 'feat/wt', revision: 'abc', defaultBranch: 'main', remote: null }))
+  await $.session.start({ ...START, cwd: '/worktree/packages/app' })
+  await clock.settle()
+  expect(storeWt.has('guards:/worktree/packages/app')).toBe(false)
+  const wtMigrated = (storeWt.get('guards:/repo-main') as { tool: string; key: string }[]) ?? []
+  expect(wtMigrated.some(g => g.tool === 'Read' && g.key === '/repo-main/packages/app/src/big.ts')).toBe(true)
+})
+
+test('Stage B fixes: relative mainRoot from VCS adapter never creates a relative store key', async () => {
+  const roots = await guardRoots({
+    session: { cwd: async () => '/worktree' },
+    vcs: {
+      detect: async () => ({
+        vcs: 'git',
+        root: '/worktree',
+        mainRoot: '../relative-main',
+        branch: 'main',
+        revision: 'abc',
+        defaultBranch: 'main',
+        remote: null,
+      }),
+    },
+  } as never)
+  expect(roots.key).toBe('guards:/worktree')
+  expect(roots.mainRoot).toBe('/worktree')
+})
+
+test('Stage B fixes: desktop strip cold-cache Handoff button triggers handoff', async ($, on) => {
+  const { clock } = engine(on, { ...usage, context: { ...usage.context, tokens: 80_000, percent: 40 } }, () => transcript)
+  on('ui.render', { component: 'AbovePrompt' }, () => ({ type: 'Box', props: {}, children: [] }) as never)
+  const writes = new Map<string, string>()
+  on('fs.exists', () => ({ value: true }))
+  on('fs.read', () => ({ deny: 'ENOENT' }))
+  on('fs.write', (_$, e) => {
+    writes.set(slashed(e.path), e.text)
+    return { value: undefined }
+  })
+  let askCalled = false
+  on('tool.call', { tool: 'AskUserQuestion' }, () => {
+    askCalled = true
+    throw new Error('AskUserQuestion must not be called')
+  })
+
+  await $.session.start({ ...START, surface: 'desktop' })
+  await $.turn.complete(turn)
+  await clock.advance(61 * 60_000)
+  await clock.settle()
+
+  const band = await strip($, 'desktop', 140)
+  const drawn = JSON.stringify(await band.drawn())
+  expect(drawn).toContain('cache cold')
+  expect(drawn).not.toContain('w handoff')
+  expect(drawn).toContain('Handoff')
+
+  await band.press({ key: 'handoff' })
+  await clock.settle()
+  expect([...writes.keys()].some(p => p.endsWith(HANDOFF))).toBe(true)
+  expect(askCalled).toBe(false)
+  await band.unmount()
+})
+
+const bigOutput = (lines = 400, secret = '') => {
+  const out: string[] = []
+  for (let i = 1; i <= lines; i++) {
+    if (i === 180) out.push(`ERROR: database connection failed at retry 3${secret ? ` token=${secret}` : ''}`)
+    else if (i === 181) out.push('ERROR: database connection failed at retry 3') // duplicate should be deduped
+    else if (i === 220) out.push('warning: deprecated API call in worker pool')
+    else out.push(`line ${i} padding output payload ${'x'.repeat(210)}`)
+  }
+  return out.join('\n')
+}
+
+test('U1: buildSpillPreview keeps head, deduped matched error/warning lines with L#, tail, and path', () => {
+  const raw = bigOutput(400)
+  const preview = buildSpillPreview(raw, `${SPILL_DIR}/tu_1.txt`, 24_000)
+  expect(preview).toContain('[cc-side-context spilled ~24.0k tokens (400 lines)')
+  expect(preview).toContain('--- head ---')
+  expect(preview).toContain('line 1 ')
+  expect(preview).toContain('--- matched errors/warnings ---')
+  expect(preview).toContain('L180: ERROR: database connection failed at retry 3')
+  expect(preview).not.toContain('L181: ERROR: database connection failed at retry 3')
+  expect(preview).toContain('L220: warning: deprecated API call in worker pool')
+  expect(preview).toContain('--- tail ---')
+  expect(preview).toContain('line 400 ')
+  expect(preview).toContain(`Full output saved at ${SPILL_DIR}/tu_1.txt`)
+  expect(preview.length).toBeLessThanOrEqual(6_000)
+})
+
+test('U1: Bash, WebFetch, Grep, and mcp__* spill with schema intact; Read, errors, and small results pass through', async ($, on) => {
+  resetSpillState()
+  const storeMem = new Map<string, unknown>()
+  const writes = new Map<string, string>()
+  const chmodCalls: string[][] = []
+  const { clock } = engine(on, usage, () => transcript)
+  on('store.get', (_$, e) => ({ value: storeMem.get(e.key) }))
+  on('store.set', (_$, e) => {
+    storeMem.set(e.key, e.value)
+    return { value: undefined }
+  })
+  on('fs.exists', (_$, e) => ({ value: slashed(e.path).endsWith(HANDOFF_IGNORE) }))
+  on('fs.list', (_$, e) => {
+    if (slashed(e.path).endsWith(SPILL_DIR)) {
+      const files = [...writes.entries()]
+        .filter(([p]) => p.includes(`${SPILL_DIR}/`))
+        .map(([p, t]) => ({ name: p.split('/').pop()!, kind: 'file' as const, size: t.length, mtimeMs: 1_000_000, isLink: false }))
+      return { value: files }
+    }
+    return { value: [] }
+  })
+  on('fs.write', (_$, e) => {
+    writes.set(slashed(e.path), e.text)
+    return { value: undefined }
+  })
+  on('process.run', (_$, e) => {
+    chmodCalls.push([...e.argv])
+    return { value: { stdout: '', stderr: '', exitCode: 0, isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('session.redact', (_$, e) => ({ value: e.text.replace(/SECRET_ABC/g, '[REDACTED]') }))
+
+  const huge = bigOutput(400, 'SECRET_ABC')
+  on('tool.run', { tool: 'Bash' }, (_$, e) => {
+    if (e.tool_use_id === 'bash-small') return { result: { stdout: 'ok', stderr: '', interrupted: false } } as never
+    if (e.tool_use_id === 'bash-err') return { isError: true, result: { stdout: huge, stderr: 'boom', interrupted: false } } as never
+    return { result: { stdout: huge, stderr: 'warn stderr', interrupted: false } } as never
+  })
+  on('tool.run', { tool: 'WebFetch' }, () => ({
+    result: { result: huge, bytes: huge.length, code: 200, url: 'https://example.com' },
+  }) as never)
+  on('tool.run', { tool: 'Grep' }, () => ({
+    result: { content: huge, numFiles: 12, mode: 'content' },
+  }) as never)
+  on('tool.run', { tool: /^mcp__/ }, () => ({
+    result: 'mcp-raw',
+    content: [{ type: 'text', text: huge }],
+  }) as never)
+  on('tool.run', { tool: 'Read' }, () => ({
+    result: { file: { content: huge } },
+  }) as never)
+
+  await $.session.start(START)
+  await clock.settle()
+
+  // 1. Bash oversized spills, preserves interrupted flag, redacts secret, chmod 600
+  const bashOut = (await $.tool.run({ tool: 'Bash', command: 'cat huge.log', tool_use_id: 'tu-bash-1' } as never)) as {
+    result: { stdout: string; stderr: string; interrupted: boolean }
+  }
+  expect(bashOut.result.interrupted).toBe(false)
+  expect(bashOut.result.stderr).toBe('')
+  expect(bashOut.result.stdout).toContain('[cc-side-context spilled ~')
+  expect(bashOut.result.stdout).toContain('L180: ERROR: database connection failed at retry 3')
+  expect(bashOut.result.stdout).toContain(`${SPILL_DIR}/tu-bash-1.txt`)
+  const bashSpillEntry = [...writes.entries()].find(([p]) => p.endsWith(`${SPILL_DIR}/tu-bash-1.txt`))
+  expect(bashSpillEntry?.[1]).toContain('[REDACTED]')
+  expect(bashSpillEntry?.[1]).not.toContain('SECRET_ABC')
+  expect(chmodCalls.some(c => c[0] === 'chmod' && c[1] === '600' && slashed(c[2] ?? '').endsWith(`${SPILL_DIR}/tu-bash-1.txt`))).toBe(true)
+
+  // 2. WebFetch preserves bytes/code/url
+  const wfOut = (await $.tool.run({ tool: 'WebFetch', url: 'https://example.com', prompt: 'all', tool_use_id: 'tu-wf-1' } as never)) as {
+    result: { result: string; bytes: number; code: number; url: string }
+  }
+  expect(wfOut.result.bytes).toBe(huge.length)
+  expect(wfOut.result.code).toBe(200)
+  expect(wfOut.result.url).toBe('https://example.com')
+  expect(wfOut.result.result).toContain('[cc-side-context spilled ~')
+
+  // 3. Grep preserves object fields
+  const grepOut = (await $.tool.run({ tool: 'Grep', pattern: 'foo', tool_use_id: 'tu-grep-1' } as never)) as {
+    result: { content: string; numFiles: number; mode: string }
+  }
+  expect(grepOut.result.numFiles).toBe(12)
+  expect(grepOut.result.mode).toBe('content')
+  expect(grepOut.result.content).toContain('[cc-side-context spilled ~')
+
+  // 4. mcp__* replaces content text block
+  const mcpOut = (await $.tool.run({ tool: 'mcp__srv__query', tool_use_id: 'tu-mcp-1' } as never)) as unknown as {
+    content: { type: string; text: string }[]
+  }
+  expect(mcpOut.content[0]?.type).toBe('text')
+  expect(mcpOut.content[0]?.text).toContain('[cc-side-context spilled ~')
+
+  // 5. Read, errored results, and small outputs are NEVER spilled
+  const readOut = (await $.tool.run({ tool: 'Read', file_path: '/tmp/big.txt', tool_use_id: 'tu-read-1' } as never)) as {
+    result: { file: { content: string } }
+  }
+  expect(readOut.result.file.content).toBe(huge)
+  const errOut = (await $.tool.run({ tool: 'Bash', command: 'fail', tool_use_id: 'bash-err' } as never)) as {
+    isError: boolean
+    result: { stdout: string }
+  }
+  expect(errOut.isError).toBe(true)
+  expect(errOut.result.stdout).toBe(huge)
+  const smallOut = (await $.tool.run({ tool: 'Bash', command: 'echo ok', tool_use_id: 'bash-small' } as never)) as {
+    result: { stdout: string }
+  }
+  expect(smallOut.result.stdout).toBe('ok')
+
+  // 6. Both terminal and desktop panes show live cumulative saved tokens in footer/session line
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const pane = await $.ui.mount({
+      plugin: 'cc-side-context',
+      surface,
+      component: 'Pane',
+      requestId: PANE,
+      props: { placement: 'dock', bodyColumns: 52, scroll: { bodyRows: 40 } },
+    } as never)
+    expect(JSON.stringify(await pane.drawn())).toContain('saved ~')
+    await pane.unmount()
+  }
+
+  // 7. ToolResult badge shows spilled summary + clickable Allow full next on BOTH terminal and desktop
+  // (even though the spilled preview output itself is < 5k tokens!)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const tr = await $.ui.mount({
+      plugin: 'cc-side-context',
+      surface,
+      component: 'ToolResult',
+      props: {
+        tool: 'Bash',
+        tool_use_id: 'tu-bash-1',
+        output: { stdout: bashOut.result.stdout },
+        isErrored: false,
+        isExpanded: false,
+      },
+    } as never)
+    const drawn = JSON.stringify(await tr.drawn())
+    expect(drawn).toContain('spilled ~')
+    expect(drawn).toContain('saved ~')
+    expect(drawn).toContain('Allow full next')
+    // Press Allow full next -> next oversized call passes through untouched once
+    await tr.press({ key: 'unspill-tu-bash-1' })
+    const bypassed = (await $.tool.run({ tool: 'Bash', command: 'cat huge.log', tool_use_id: `tu-bypass-${surface}` } as never)) as {
+      result: { stdout: string }
+    }
+    expect(bypassed.result.stdout).toBe(huge)
+    await tr.unmount()
+  }
+
+  // 8. /side-context unspill & spill allow-next arm one-shot bypass
+  const unspillRes = (await $.command.run(run('unspill'))) as { text: string }
+  expect(unspillRes.text).toContain('pass through in full')
+  const unspilled = (await $.tool.run({ tool: 'Bash', command: 'cat huge.log', tool_use_id: 'tu-unspill-cmd' } as never)) as {
+    result: { stdout: string }
+  }
+  expect(unspilled.result.stdout).toBe(huge)
+
+  const spillAllowRes = (await $.command.run(run('spill allow-next'))) as { text: string }
+  expect(spillAllowRes.text).toContain('pass through in full')
+  const unspilled2 = (await $.tool.run({ tool: 'Bash', command: 'cat huge.log', tool_use_id: 'tu-unspill-cmd-2' } as never)) as {
+    result: { stdout: string }
+  }
+  expect(unspilled2.result.stdout).toBe(huge)
+
+  // 9. Metrics, /side-context stats, and /side-context doctor report spills & savings
+  const curMetrics = (storeMem.get('metrics') as Record<string, number> | undefined) ?? {}
+  storeMem.set('metrics', { ...curMetrics, cacheRewriteTokensSaved: 50_000 })
+  expect(curMetrics.spillsCount).toBe(4)
+  expect(curMetrics.spilledTokensSaved).toBeGreaterThan(60_000)
+
+  const statsRes = (await $.command.run(run('stats'))) as { text: string }
+  expect(statsRes.text).toContain('Saved (est.)')
+  expect(statsRes.text).toContain('cache rewrites avoided')
+  expect(statsRes.text).toContain('spilled')
+
+  const docRes = (await $.command.run(run('doctor'))) as { text: string }
+  expect(docRes.text).toContain('spills 4')
+  expect(docRes.text).toContain('• Spills: 4 files')
+  expect(docRes.text).toContain(SPILL_DIR)
+})
+
+test('U1: spillThreshold: 0 disables spilling', { options: { spillThreshold: 0 } }, async ($, on) => {
+  resetSpillState()
+  const { clock } = engine(on, usage, () => transcript)
+  const huge = bigOutput(400)
+  on('tool.run', { tool: 'Bash' }, () => ({ result: { stdout: huge, stderr: '' } }) as never)
+  await $.session.start(START)
+  await clock.settle()
+  const out = (await $.tool.run({ tool: 'Bash', command: 'cat huge.log', tool_use_id: 'tu-off-1' } as never)) as {
+    result: { stdout: string }
+  }
+  expect(out.result.stdout).toBe(huge)
+})
+
+test('U1: failed .gitignore write falls back to TMPDIR and pruneSpills removes expired and over-cap files', async ($, on) => {
+  resetSpillState()
+  const writes = new Map<string, string>()
+  const removed: string[] = []
+  const now = 10 * 24 * 60 * 60_000
+  const { clock } = engine(on, usage, () => transcript)
+  await clock.advance(now - 1_000_000)
+  on('env.get', (_$, e) => ({ value: e.name === 'TMPDIR' ? '/var/tmp/my-tmp' : undefined }))
+  on('fs.exists', () => ({ value: false }))
+  on('fs.write', (_$, e) => {
+    if (slashed(e.path).endsWith(HANDOFF_IGNORE)) throw new Error('EACCES')
+    writes.set(slashed(e.path), e.text)
+    return { value: undefined }
+  })
+  on('fs.list', () => ({
+    value: [
+      { name: 'expired.txt', kind: 'file', size: 1024, mtimeMs: now - SPILL_TTL_MS - 1_000, isLink: false },
+      { name: 'old-big.txt', kind: 'file', size: 30 * 1024 * 1024, mtimeMs: now - 3_600_000, isLink: false },
+      { name: 'new-big.txt', kind: 'file', size: 25 * 1024 * 1024, mtimeMs: now - 60_000, isLink: false },
+    ],
+  }))
+  on('fs.remove', (_$, e) => {
+    removed.push(slashed(e.path))
+    return { value: undefined }
+  })
+  const huge = bigOutput(400)
+  on('tool.run', { tool: 'Bash' }, () => ({ result: { stdout: huge, stderr: '' } }) as never)
+
+  await $.session.start(START)
+  await clock.settle()
+
+  // pruneSpills ran on session.start: removed expired (>24h) and oldest over 50 MB cap
+  expect(removed.some(p => p.endsWith(`${SPILL_DIR}/expired.txt`))).toBe(true)
+  expect(removed.some(p => p.endsWith(`${SPILL_DIR}/old-big.txt`))).toBe(true)
+  expect(removed.some(p => p.endsWith(`${SPILL_DIR}/new-big.txt`))).toBe(false)
+
+  // Failed .gitignore write spills to TMPDIR instead of repo
+  const out = (await $.tool.run({ tool: 'Bash', command: 'cat huge.log', tool_use_id: 'tu-tmp-1' } as never)) as {
+    result: { stdout: string }
+  }
+  const tmpPaths = [...writes.keys()].filter(p => p.startsWith('/var/tmp/my-tmp/cc-side-context-spills-'))
+  expect(tmpPaths.length).toBe(1)
+  expect(tmpPaths[0]).toContain('tu-tmp-1.txt')
+  expect(out.result.stdout).toContain(tmpPaths[0]!)
+  expect([...writes.keys()].some(p => p.includes(SPILL_DIR))).toBe(false)
+
+  // Direct pruneSpills check confirms cap invariant
+  removed.length = 0
+  await pruneSpills({
+    clock: { now: async () => now },
+    fs: {
+      list: async () => [
+        { name: 'expired.txt', kind: 'file', size: 1024, mtimeMs: now - SPILL_TTL_MS - 1_000, isLink: false },
+        { name: 'old-big.txt', kind: 'file', size: 30 * 1024 * 1024, mtimeMs: now - 3_600_000, isLink: false },
+        { name: 'new-big.txt', kind: 'file', size: 25 * 1024 * 1024, mtimeMs: now - 60_000, isLink: false },
+      ],
+      remove: async (p: string) => {
+        removed.push(slashed(p))
+      },
+    },
+  } as never)
+  expect(SPILL_MAX_BYTES).toBe(50 * 1024 * 1024)
+  expect(removed.some(p => p.endsWith(`${SPILL_DIR}/expired.txt`))).toBe(true)
+  expect(removed.some(p => p.endsWith(`${SPILL_DIR}/old-big.txt`))).toBe(true)
+  expect(removed.some(p => p.endsWith(`${SPILL_DIR}/new-big.txt`))).toBe(false)
+})
+
+test('Stage C fixes: Bash isImage passthrough, mcp__* non-text preservation and result schema, one-shot unspill re-arms, and desktop notify copy', async ($, on) => {
+  resetSpillState()
+  resetCacheAlarm()
+  const storeMem = new Map<string, unknown>()
+  const writes = new Map<string, string>()
+  const { clock } = engine(on, usage, () => transcript)
+  on('store.get', (_$, e) => ({ value: storeMem.get(e.key) }))
+  on('store.set', (_$, e) => {
+    storeMem.set(e.key, e.value)
+    return { value: undefined }
+  })
+  on('fs.exists', (_$, e) => ({ value: slashed(e.path).endsWith(HANDOFF_IGNORE) }))
+  on('fs.list', () => ({ value: [] }))
+  on('fs.write', (_$, e) => {
+    writes.set(slashed(e.path), e.text)
+    return { value: undefined }
+  })
+
+  const huge = bigOutput(400)
+  const wideHuge = '\u4e00'.repeat(25_000)
+  const sdkImg = { type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/png' as const, data: 'abc' } }
+  on('tool.run', { tool: 'Bash' }, (_$, e) => {
+    if (e.tool_use_id === 'tu-bash-img') {
+      return { result: { stdout: huge, stderr: '', isImage: true, interrupted: false } } as never
+    }
+    return { result: { stdout: huge, stderr: '', interrupted: false } } as never
+  })
+  on('tool.run', { tool: /^mcp__/ }, (_$, e) => {
+    if (e.tool_use_id === 'tu-mcp-result-only') {
+      return { result: { rows: huge } } as never
+    }
+    return {
+      result: 'mcp-raw',
+      content: [
+        sdkImg,
+        { type: 'text', text: wideHuge },
+      ],
+    } as never
+  })
+
+  await $.session.start(START)
+  await clock.settle()
+
+  // 1. Bash with isImage: true and large stdout passes through untouched
+  const imgOut = (await $.tool.run({ tool: 'Bash', command: 'cat img.png', tool_use_id: 'tu-bash-img' } as never)) as {
+    result: { stdout: string; isImage: boolean }
+  }
+  expect(imgOut.result.isImage).toBe(true)
+  expect(imgOut.result.stdout).toBe(huge)
+
+  // 2a. mcp__* mixed content spills text block while preserving non-text blocks intact (via engine hook)
+  const mcpMixed = (await $.tool.run({ tool: 'mcp__srv__shot', tool_use_id: 'tu-mcp-mixed' } as never)) as unknown as {
+    content: ({ type: 'text'; text: string } | typeof sdkImg)[]
+  }
+  expect(mcpMixed.content.length).toBe(2)
+  expect(mcpMixed.content[0]?.type).toBe('text')
+  expect((mcpMixed.content[0] as { type: 'text'; text: string }).text).toContain('[cc-side-context spilled ~')
+  expect(mcpMixed.content[1]).toEqual(sdkImg)
+
+  // 2b. Direct maybeSpillResult verifies arbitrary non-text block shape { type: 'image', data: 'abc' } is preserved
+  const fakeSpillEngine = {
+    clock: { now: async () => 1_000_000 },
+    env: { get: async () => undefined },
+    session: { cwd: async () => '/repo', redact: async (t: string) => t },
+    fs: { exists: async () => true, write: async () => undefined },
+    process: { run: async () => ({ stdout: '', stderr: '', exitCode: 0, isStdoutTruncated: false, isStderrTruncated: false }) },
+    store: { get: async () => undefined, set: async () => undefined },
+    ui: { toast: () => undefined },
+  } as never
+  const directMixed = await maybeSpillResult(
+    fakeSpillEngine,
+    'mcp__srv__shot',
+    { tool_use_id: 'tu-mcp-direct' },
+    {
+      result: 'mcp-raw',
+      content: [
+        { type: 'image', data: 'abc' },
+        { type: 'text', text: huge },
+      ],
+    },
+    20_000,
+  )
+  expect(directMixed.content.length).toBe(2)
+  expect(directMixed.content[0]?.type).toBe('text')
+  expect((directMixed.content[0] as { type: 'text'; text: string }).text).toContain('[cc-side-context spilled ~')
+  expect(directMixed.content[1]).toEqual({ type: 'image', data: 'abc' })
+
+  // Also verify mcp__* without content sets content alongside untouched result
+  const mcpResultOnly = (await $.tool.run({ tool: 'mcp__srv__rows', tool_use_id: 'tu-mcp-result-only' } as never)) as unknown as {
+    result: { rows: string }
+    content: { type: 'text'; text: string }[]
+  }
+  expect(mcpResultOnly.result.rows).toBe(huge)
+  expect(mcpResultOnly.content[0]?.type).toBe('text')
+  expect(mcpResultOnly.content[0]?.text).toContain('[cc-side-context spilled ~')
+
+  // 3. One-shot unspill disarms after first oversized call; second oversized call spills again
+  await $.command.run(run('unspill'))
+  const pass1 = (await $.tool.run({ tool: 'Bash', command: 'cat huge.log', tool_use_id: 'tu-unspill-once-1' } as never)) as {
+    result: { stdout: string }
+  }
+  expect(pass1.result.stdout).toBe(huge)
+  const spill2 = (await $.tool.run({ tool: 'Bash', command: 'cat huge.log', tool_use_id: 'tu-unspill-once-2' } as never)) as {
+    result: { stdout: string }
+  }
+  expect(spill2.result.stdout).toContain('[cc-side-context spilled ~')
+
+  // 4. Desktop cache notification copy does not say "press w" (terminal keeps it)
+  const sentMsgs: string[] = []
+  const fakeNotifyEngine = {
+    session: { cwd: async () => '/repo', id: async () => 'sess-desktop' },
+    vcs: { detect: async () => ({ vcs: 'git', root: '/repo', mainRoot: '/repo', branch: 'main', revision: 'abc', defaultBranch: 'main', remote: null }) },
+    clock: {
+      now: async () => 1_000_000,
+      after: (_ms: number, cb: () => void) => {
+        void cb
+      },
+    },
+    ui: {
+      notify: async (msg: string) => {
+        sentMsgs.push(msg)
+        return { isSent: true, channel: 'desktop' }
+      },
+      cancelNotify: async () => ({ isSent: true }),
+    },
+    store: { get: async () => undefined, set: async () => undefined },
+  } as never
+  const notifyLive: Live = {
+    snapshot: toSnapshot(big.context, 'summary', 1_000_000, big),
+    delta: 0,
+    last: 300_000,
+    history: [300_000],
+    eaters: [],
+    lastReply: 1_000_000,
+    warned: { cold: false, quality: false },
+    stats: { peak: 300_000, compactions: 0, colds: 0 },
+    scale: 1,
+    exactAt: null,
+    memo: { summaries: [] },
+    fresh: false,
+    seed: null,
+  }
+  await scheduleCacheAlarm(fakeNotifyEngine, notifyLive, {}, 1_000_000, true)
+  expect(sentMsgs.length).toBe(1)
+  expect(sentMsgs[0]).not.toContain('press w')
+  expect(sentMsgs[0]).toContain('start a handoff (0 tokens)')
+  resetCacheAlarm()
+})
+
+test('Live UX Fix 1: formatRunwayText caps distant turns and sparklines show vertical variation on 1M window', () => {
+  expect(RUNWAY_SHOW_TURNS_MAX).toBe(25)
+  expect(formatRunwayText({ points: [80_000, 90_000], perTurn: 0, turnsLeft: null })).toBe('')
+  expect(formatRunwayText({ points: [80_000, 90_000, 100_000], perTurn: 3_000, turnsLeft: 102 })).toBe('+3.0k/turn')
+  expect(formatRunwayText({ points: [80_000, 90_000, 100_000], perTurn: 3_000, turnsLeft: 26 })).toBe('+3.0k/turn')
+  expect(formatRunwayText({ points: [80_000, 90_000, 100_000], perTurn: 3_000, turnsLeft: 25 })).toBe('+3.0k/turn · ~25 turns to limit')
+  expect(formatRunwayText({ points: [80_000, 90_000, 100_000], perTurn: 10_000, turnsLeft: 5 })).toBe('+10.0k/turn · ~5 turns to limit')
+  expect(formatRunwayText({ points: [190_000, 200_000, 210_000], perTurn: 10_000, turnsLeft: 0 })).toBe('+10.0k/turn · at limit')
+
+  // Small drift on a 1M window visibly ascends instead of flattening to ▁▁▁▁
+  const driftText = sparklineText([85_000, 88_000, 91_000, 94_000], 1_000_000, 10)
+  expect(driftText[0]).toBe('▁')
+  expect(driftText[3]).toBe('█')
+  expect(new Set(driftText).size).toBeGreaterThanOrEqual(4)
+
+  // Flat positive series uses low baseline ▂; flat zeros use ▁
+  expect(sparklineText([50_000, 50_000, 50_000], 1_000_000, 10)).toBe('▂▂▂')
+  expect(sparklineText([0, 0, 0], 1_000_000, 10)).toBe('▁▁▁')
+
+  // SVG polyline y-coordinates vary visibly for [85k, 88k, 91k, 94k] on a 1M window
+  const driftSvg = sparklineSvg([85_000, 88_000, 91_000, 94_000], 1_000_000, 400_000, 84, 20)
+  const polyMatch = /<polyline points="([^"]+)"/.exec(driftSvg)
+  expect(polyMatch).not.toBeNull()
+  const ys = (polyMatch?.[1] ?? '').split(' ').map(pt => Number(pt.split(',')[1]))
+  expect(ys.length).toBe(4)
+  expect(Math.max(...ys) - Math.min(...ys)).toBeGreaterThan(4)
+  // Budget far above visible range is omitted from SVG so it doesn't flatten the slope
+  expect(driftSvg).not.toContain('stroke-dasharray="3,2"')
+})
+
+test('Live UX Fix 2: desktop AbovePrompt strip omits axis ticks while full pane keeps them', async ($, on) => {
+  const millUsage: SessionUsage = {
+    ...usage,
+    context: {
+      ...usage.context,
+      tokens: 230_000,
+      window: 1_000_000,
+      percent: 23,
+      breakdown: {
+        ...usage.context.breakdown!,
+        totalTokens: 230_000,
+        maxTokens: 1_000_000,
+        rawMaxTokens: 1_000_000,
+      },
+    },
+  }
+  const { clock } = engine(on, millUsage, () => transcript)
+  on('ui.render', { component: 'AbovePrompt' }, () => ({ type: 'Box', props: {}, children: [] }) as never)
+  await $.session.start({ ...START, surface: 'desktop' })
+  await clock.settle()
+
+  const band = await strip($, 'desktop', 90)
+  await clock.settle()
+  const stripDrawn = await band.drawn()
+  const stripTexts: string[] = []
+  const collectTexts = (node: unknown) => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) return node.forEach(collectTexts)
+    const rec = node as { type?: string; children?: unknown[] }
+    if (rec.type === 'Text' && Array.isArray(rec.children)) {
+      stripTexts.push(rec.children.filter((c): c is string => typeof c === 'string').join(''))
+    }
+    if (Array.isArray(rec.children)) rec.children.forEach(collectTexts)
+  }
+  collectTexts(stripDrawn)
+  expect(stripTexts).not.toContain('0')
+  expect(stripTexts).not.toContain('1M')
+  await band.unmount()
+
+  const pane = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'Pane',
+    requestId: PANE,
+    props: { placement: 'dock', bodyColumns: 52, scroll: { bodyRows: 40 } },
+  } as never)
+  const paneTexts: string[] = []
+  const collectPaneTexts = (node: unknown) => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) return node.forEach(collectPaneTexts)
+    const rec = node as { type?: string; children?: unknown[] }
+    if (rec.type === 'Text' && Array.isArray(rec.children)) {
+      paneTexts.push(rec.children.filter((c): c is string => typeof c === 'string').join(''))
+    }
+    if (Array.isArray(rec.children)) rec.children.forEach(collectPaneTexts)
+  }
+  collectPaneTexts(await pane.drawn())
+  expect(paneTexts).toContain('0')
+  expect(paneTexts).toContain('1M')
+  await pane.unmount()
+})
+
+test('Live UX Fix 3: inline handoff confirm parity on desktop & terminal, strip opens pane, zero AskUserQuestion', async ($, on) => {
+  resetCaps()
+  const { clock, toasts, panes } = engine(on, { ...usage, context: { ...usage.context, tokens: 80_000, percent: 40 } }, () => transcript)
+  mock.store(on)
+  on('ui.render', { component: 'AbovePrompt' }, () => ({ type: 'Box', props: {}, children: [] }) as never)
+  let askCalled = false
+  on('fs.exists', () => ({ value: true }))
+  on('fs.read', () => ({ value: '' }))
+  on('fs.write', () => ({ value: undefined }))
+  on('ui.copy', () => ({ value: { isCopied: true } }))
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+  on('tool.call', { tool: 'AskUserQuestion' }, () => {
+    askCalled = true
+    throw new Error('AskUserQuestion must not be called')
+  })
+
+  await $.session.start({ ...START, surface: 'desktop' })
+  await $.turn.complete(turn)
+  await clock.advance(61 * 60_000)
+  await clock.settle()
+
+  // Strip handoff button saves handoff and opens the pane so inline confirm is visible
+  const band = await strip($, 'desktop', 140)
+  await band.press({ key: 'handoff' })
+  await clock.settle()
+  expect(panes.some(p => p.id === PANE)).toBe(true)
+  expect(askCalled).toBe(false)
+  await band.unmount()
+
+  // Both desktop and terminal panes display the inline confirmation buttons
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const pane = await $.ui.mount({
+      plugin: 'cc-side-context',
+      surface,
+      component: 'Pane',
+      requestId: PANE,
+      props: { placement: 'dock', bodyColumns: 52, scroll: { bodyRows: 40 } },
+    } as never)
+    const drawn = JSON.stringify(await pane.drawn())
+    expect(drawn).toContain('handoff-fresh')
+    expect(drawn).toContain('handoff-keep')
+    if (surface === 'desktop') {
+      expect(drawn).toContain('Start fresh')
+      expect(drawn).toContain('Keep current')
+    } else {
+      expect(drawn).toContain('y: start fresh')
+      expect(drawn).toContain('n: keep')
+    }
+    await pane.unmount()
+  }
+
+  // Submitting a prompt clears pending inline confirmation
+  await $.prompt.submit({ text: 'continue here', wait: false, origin: { kind: 'user' } } as never)
+  await clock.settle()
+  const paneAfter = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'Pane',
+    requestId: PANE,
+    props: { placement: 'dock', bodyColumns: 52, scroll: { bodyRows: 40 } },
+  } as never)
+  expect(JSON.stringify(await paneAfter.drawn())).not.toContain('handoff-fresh')
+  expect(askCalled).toBe(false)
+  expect(toasts.some(t => t.includes('confirm in the pane'))).toBe(true)
+  await paneAfter.unmount()
+})
+
+test('Live UX Fix 4: doctor live-probes redact/vcs, reports notify reason, and desktop toast fallback fires without re-calling ui.notify', async ($, on) => {
+  resetCaps()
+  resetCacheAlarm()
+  const { clock, toasts } = engine(on, big, () => transcript)
+  mock.store(on)
+  on('session.redact', (_$, e) => ({ value: e.text }))
+  on('vcs.detect', () => null)
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+  let notifyCalls = 0
+  on('ui.notify', () => {
+    notifyCalls++
+    return { value: { isSent: false, reason: 'no-surface' } } as never
+  })
+
+  await $.session.start({ ...START, surface: 'desktop' })
+  await clock.settle()
+
+  // Turn completes -> desktop ui.notify fails with reason 'no-surface' -> schedules toast-only fallback
+  await $.turn.complete(turn)
+  await clock.settle()
+  expect(notifyCalls).toBe(1)
+
+  // /side-context doctor live-probes redact & vcs from unknown -> ok, collapses untested on-demand caps, shows notify reason
+  const doctor = ((await $.command.run(run('doctor'))) as { text: string }).text
+  expect(doctor).toContain('Capabilities')
+  expect(doctor).toContain('Storage')
+  expect(doctor).toContain('Metrics')
+  expect(doctor).toContain('• ✓ redact ok')
+  expect(doctor).toContain('• ✓ vcs ok')
+  expect(doctor).toContain('• ✗ notify unavailable (no-surface — using in-app toast)')
+  expect(doctor).toContain('• ○ untested: cancelNotify, sessionLoad, promptFill')
+  expect(doctor).not.toContain('uiAsk')
+
+  // Advancing to T-3m fires the toast fallback ONCE without re-calling ui.notify
+  await clock.advance(57 * 60_000)
+  await clock.settle()
+  expect(notifyCalls).toBe(1)
+  expect(toasts.some(t => t.includes('Prompt cache expires in 3m'))).toBe(true)
+
+  const toastCount = toasts.length
+  await clock.advance(60_000)
+  await clock.settle()
+  expect(notifyCalls).toBe(1)
+  expect(toasts.length).toBe(toastCount)
+
+  // Replying before expiry records cache alarms 1 (1 saved) — shown >= saved
+  await $.prompt.submit({ text: 'keep warm', wait: false, origin: { kind: 'user' } } as never)
+  await clock.settle()
+  const docAfter = ((await $.command.run(run('doctor'))) as { text: string }).text
+  expect(docAfter).toContain('cache alarms 1 (1 saved)')
+  resetCacheAlarm()
+  resetCaps()
+})
+
+test('Live UX Fix 5: Bash persistedOutputPath rescues hidden errors, strips persisted fields, omits saved ~0, respects allowNextFull and >4MB cap', async ($, on) => {
+  resetSpillState()
+  const storeMem = new Map<string, unknown>()
+  const writes = new Map<string, string>()
+  const persistedFiles = new Map<string, string>()
+  const { clock } = engine(on, usage, () => transcript)
+  on('store.get', (_$, e) => ({ value: storeMem.get(e.key) }))
+  on('store.set', (_$, e) => {
+    storeMem.set(e.key, e.value)
+    return { value: undefined }
+  })
+  const readPaths: string[] = []
+  on('fs.exists', (_$, e) => ({ value: slashed(e.path).endsWith(HANDOFF_IGNORE) }))
+  on('fs.stat', () => {
+    throw new Error('stat unavailable')
+  })
+  on('fs.read', (_$, e) => {
+    const p = slashed(e.path)
+    readPaths.push(p)
+    const data = persistedFiles.get(p)
+    if (data === undefined) throw new Error('ENOENT')
+    return { value: data }
+  })
+  on('fs.write', (_$, e) => {
+    writes.set(slashed(e.path), e.text)
+    return { value: undefined }
+  })
+  on('session.redact', (_$, e) => ({ value: e.text.replace(/SECRET_PERSISTED/g, '[REDACTED]') }))
+
+  const fullLines: string[] = []
+  for (let i = 1; i <= 6500; i++) {
+    if (i === 6000) fullLines.push('ERROR: synthetic failure at line 6000 SECRET_PERSISTED')
+    else fullLines.push(`line ${i} filler output payload ${'z'.repeat(20)}`)
+  }
+  const fullText = fullLines.join('\n')
+  const truncatedStdout = fullLines.slice(0, 500).join('\n') // ~25k chars (<20k tokens)
+  const persistedPath = '/tmp/claude-persisted-6500.log'
+  persistedFiles.set(persistedPath, fullText)
+
+  // Also create a tiny inline stdout case where preview >= inlineTokens -> savedTokens === 0
+  const tinyStdout = 'Output persisted to disk.'
+
+  on('tool.run', { tool: 'Bash' }, (_$, e) => {
+    if (e.tool_use_id === 'tu-persisted-1' || e.tool_use_id === 'tu-persisted-allow') {
+      return {
+        result: {
+          stdout: truncatedStdout,
+          stderr: '',
+          interrupted: false,
+          persistedOutputPath: persistedPath,
+          persistedOutputSize: fullText.length,
+        },
+      } as never
+    }
+    if (e.tool_use_id === 'tu-persisted-zero') {
+      return {
+        result: {
+          stdout: tinyStdout,
+          stderr: '',
+          interrupted: false,
+          persistedOutputPath: persistedPath,
+          persistedOutputSize: fullText.length,
+        },
+      } as never
+    }
+    if (e.tool_use_id === 'tu-persisted-huge') {
+      return {
+        result: {
+          stdout: tinyStdout,
+          stderr: '',
+          interrupted: false,
+          persistedOutputPath: '/tmp/claude-persisted-5mb.log',
+          persistedOutputSize: 5 * 1024 * 1024,
+        },
+      } as never
+    }
+    if (e.tool_use_id === 'tu-persisted-unknown-size') {
+      return {
+        result: {
+          stdout: truncatedStdout,
+          stderr: '',
+          interrupted: false,
+          persistedOutputPath: '/tmp/claude-persisted-unknown.log',
+        },
+      } as never
+    }
+    return { result: { stdout: 'ok', stderr: '' } } as never
+  })
+
+  await $.session.start(START)
+  await clock.settle()
+
+  // 1. Smart spill rescues L6000 error from persistedOutputPath, redacts, strips persisted fields
+  const out = (await $.tool.run({ tool: 'Bash', command: 'run-suite', tool_use_id: 'tu-persisted-1' } as never)) as {
+    result: Record<string, unknown>
+  }
+  expect(out.result.persistedOutputPath).toBeUndefined()
+  expect(out.result.persistedOutputSize).toBeUndefined()
+  expect(String(out.result.stdout)).toContain('L6000: ERROR: synthetic failure at line 6000')
+  const savedFile = [...writes.entries()].find(([p]) => p.endsWith(`${SPILL_DIR}/tu-persisted-1.txt`))
+  expect(savedFile?.[1]).toContain('[REDACTED]')
+  expect(savedFile?.[1]).not.toContain('SECRET_PERSISTED')
+
+  // 2. Honest savings: when inline stdout is smaller than preview, savedTokens is 0 and ToolResult omits "(saved ~0)"
+  const zeroOut = (await $.tool.run({ tool: 'Bash', command: 'run-tiny', tool_use_id: 'tu-persisted-zero' } as never)) as {
+    result: Record<string, unknown>
+  }
+  expect(String(zeroOut.result.stdout)).toContain('L6000: ERROR: synthetic failure at line 6000')
+  const tr = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'ToolResult',
+    props: { tool: 'Bash', tool_use_id: 'tu-persisted-zero', output: zeroOut.result, isErrored: false, isExpanded: false },
+  } as never)
+  const trDrawn = JSON.stringify(await tr.drawn())
+  expect(trDrawn).toContain('spilled ~')
+  expect(trDrawn).not.toContain('(saved ~0)')
+  await tr.unmount()
+
+  // 3. Files > 4 MB are skipped safely (fail-open, persistedOutputPath kept)
+  const hugeOut = (await $.tool.run({ tool: 'Bash', command: 'run-5mb', tool_use_id: 'tu-persisted-huge' } as never)) as {
+    result: Record<string, unknown>
+  }
+  expect(hugeOut.result.stdout).toBe(tinyStdout)
+  expect(hugeOut.result.persistedOutputPath).toBe('/tmp/claude-persisted-5mb.log')
+
+  // 3b. Omitted persistedOutputSize + failed fs.stat skips reading persisted path (does not bypass 4 MB cap)
+  const unknownOut = (await $.tool.run({ tool: 'Bash', command: 'run-unknown', tool_use_id: 'tu-persisted-unknown-size' } as never)) as {
+    result: Record<string, unknown>
+  }
+  expect(unknownOut.result.stdout).toBe(truncatedStdout)
+  expect(unknownOut.result.persistedOutputPath).toBe('/tmp/claude-persisted-unknown.log')
+  expect(readPaths).not.toContain('/tmp/claude-persisted-unknown.log')
+
+  // 4. allowNextFull is NOT consumed by >4 MB non-spilling outputs, and bypasses persistedOutputPath spill once
+  await $.command.run(run('unspill'))
+  const hugeWhileArmed = (await $.tool.run({ tool: 'Bash', command: 'run-5mb', tool_use_id: 'tu-persisted-huge' } as never)) as {
+    result: Record<string, unknown>
+  }
+  expect(hugeWhileArmed.result.stdout).toBe(tinyStdout)
+  const bypassed = (await $.tool.run({ tool: 'Bash', command: 'run-suite', tool_use_id: 'tu-persisted-allow' } as never)) as {
+    result: Record<string, unknown>
+  }
+  expect(bypassed.result.stdout).toBe(truncatedStdout)
+  expect(bypassed.result.persistedOutputPath).toBe(persistedPath)
 })

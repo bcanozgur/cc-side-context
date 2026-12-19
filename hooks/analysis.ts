@@ -1,6 +1,6 @@
 import type { SessionMessage, ToolUseSummary } from 'claude-code'
 
-import type { Eater, Guard, Memo } from '../types'
+import type { Eater, Guard, GuardTool, Memo, VcsContext } from '../types'
 
 // What the pane reads out of the transcript: no API calls, so every figure
 // here is an estimate from text length
@@ -73,10 +73,13 @@ export const fmt = (n: number): string => {
   return `${Math.round(n)}`
 }
 
+export const reasonOf = (err: unknown): string => (err instanceof Error ? err.message : String(err))
+
 const str = (v: unknown): string => (typeof v === 'string' ? v : '')
 const tail = (path: string) => path.split(/[\\/]/).filter(Boolean).slice(-2).join('/')
 // C:\Users\me or c:/Users/me: on Windows case and separator do not tell paths apart
 const isWindowsPath = (path: string) => /^[A-Za-z]:[\\/]/.test(path)
+export const isAbsolutePath = (path: string) => path.startsWith('/') || path.startsWith('\\') || isWindowsPath(path)
 const windowsKey = (path: string) => path.replace(/\\/g, '/').toLowerCase()
 const isInside = (path: string, cwd: string) =>
   path.startsWith(`${cwd}/`) || (isWindowsPath(cwd) && windowsKey(path).startsWith(`${windowsKey(cwd).replace(/\/+$/, '')}/`))
@@ -85,6 +88,10 @@ const short = (path: string, cwd = '') => tail(cwd && isInside(path, cwd) ? path
 const clip = (s: string, n: number) => {
   const flat = s.replace(/\s+/g, ' ').trim()
   return flat.length > n ? `${flat.slice(0, n - 1)}…` : flat
+}
+const clipTail = (s: string, n: number) => {
+  const flat = s.replace(/\s+/g, ' ').trim()
+  return flat.length > n ? `…${flat.slice(-(n - 1))}` : flat
 }
 
 // Shell words, quotes kept together, and the operators between commands; a
@@ -221,9 +228,30 @@ export const tipOf = (tool: string): string => {
   }
 }
 
-// What a guard matches on: the file a Read took whole, the command a Bash ran
-const rawOf = (use: Pick<ToolUseSummary, 'tool' | 'input'>): string =>
-  use.tool === 'Read' ? str(use.input.file_path) : use.tool === 'Bash' ? bashKey(str(use.input.command)) : ''
+// What a guard matches on: Read path, normalized Bash command, Grep pattern+path,
+// WebFetch hostname, or full MCP tool name
+export const isGuardTool = (tool: string): tool is GuardTool =>
+  tool === 'Read' || tool === 'Bash' || tool === 'Grep' || tool === 'WebFetch' || /^mcp__.+?__.+$/.test(tool)
+
+export const rawOf = (use: Pick<ToolUseSummary, 'tool' | 'input'>): string => {
+  switch (use.tool) {
+    case 'Read':
+      return use.input.offset === undefined && use.input.limit === undefined && use.input.pages === undefined
+        ? str(use.input.file_path)
+        : ''
+    case 'Bash':
+      return bashKey(str(use.input.command))
+    case 'Grep': {
+      const pat = str(use.input.pattern).trim()
+      const p = str(use.input.path).trim()
+      return pat ? (p ? `${pat}\u0000${p}` : pat) : ''
+    }
+    case 'WebFetch':
+      return /^https?:\/\/([^/]+)/i.exec(str(use.input.url))?.[1]?.toLowerCase() ?? ''
+    default:
+      return isGuardTool(use.tool) ? use.tool : ''
+  }
+}
 
 // One row's name: the tool, what it worked on, and how often
 export const eaterLabel = (e: Pick<Eater, 'tool' | 'target' | 'count'>): string => `${toolLabel(e.tool)} ${e.target}${e.count > 1 ? ` ×${e.count}` : ''}`
@@ -239,8 +267,10 @@ const fold = (into: Map<string, Eater>, m: SessionMessage, cwd: string, shared: 
     const key = `${use.tool}\u0000${target}`
     const tokens = estimate(use.text)
     const seen = into.get(key) ?? shared.get(key)
-    if (seen) into.set(key, { ...seen, tokens: seen.tokens + tokens, count: seen.count + 1 })
-    else {
+    if (seen) {
+      const raw = seen.raw ?? (rawOf(use) || undefined)
+      into.set(key, { ...seen, tokens: seen.tokens + tokens, count: seen.count + 1, ...(raw ? { raw } : {}) })
+    } else {
       const raw = rawOf(use)
       into.set(key, { tool: use.tool, target, tokens, count: 1, ...(raw ? { raw } : {}) })
     }
@@ -262,11 +292,30 @@ const signatureOf = (m: SessionMessage | undefined): string =>
 // after the call itself
 const TAIL = 2
 
+export const findToolUse = (messages: readonly SessionMessage[], toolUseId: string): ToolUseSummary | undefined => {
+  if (!toolUseId) return undefined
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (!m || m.role !== 'assistant') continue
+    const hit = m.toolUses.find(u => u.tool_use_id === toolUseId)
+    if (hit) return hit
+  }
+  return undefined
+}
+
+const indexToolUses = (into: Map<string, ToolUseSummary>, m: SessionMessage) => {
+  if (m.role !== 'assistant') return
+  for (const use of m.toolUses) {
+    if (use.tool_use_id) into.set(use.tool_use_id, use)
+  }
+}
+
 // The eaters kept from one scan to the next, so a long session folds in only
 // what is new. A transcript that changed underneath (a compaction, /clear,
 // /resume) is folded again from the start.
 export class EaterIndex {
   private folded = new Map<string, Eater>()
+  private foldedUses = new Map<string, ToolUseSummary>()
   private done = 0
   private head = ''
   private last = ''
@@ -274,6 +323,7 @@ export class EaterIndex {
   private size = 0
   private tailSize = 0
   private tail = new Map<string, Eater>()
+  private tailUses = new Map<string, ToolUseSummary>()
 
   update(messages: readonly SessionMessage[], cwd = ''): this {
     const stable = Math.max(0, messages.length - TAIL)
@@ -281,6 +331,7 @@ export class EaterIndex {
       cwd === this.cwd && this.done <= stable && signatureOf(messages[0]) === this.head && (this.done === 0 || signatureOf(messages[this.done - 1]) === this.last)
     if (!isSame) {
       this.folded = new Map()
+      this.foldedUses = new Map()
       this.done = 0
       this.size = 0
       this.cwd = cwd
@@ -290,17 +341,25 @@ export class EaterIndex {
       const m = messages[i]
       if (!m) continue
       fold(this.folded, m, cwd)
+      indexToolUses(this.foldedUses, m)
       this.size += sizeOf(m)
     }
     this.done = stable
     this.last = signatureOf(messages[stable - 1])
     this.tail = new Map()
+    this.tailUses = new Map()
     this.tailSize = 0
     for (const m of messages.slice(stable)) {
       fold(this.tail, m, cwd, this.folded)
+      indexToolUses(this.tailUses, m)
       this.tailSize += sizeOf(m)
     }
     return this
+  }
+
+  toolUseById(id: string): ToolUseSummary | undefined {
+    if (!id) return undefined
+    return this.tailUses.get(id) ?? this.foldedUses.get(id)
   }
 
   // The rough size of the whole conversation, for calibrating against an exact count
@@ -331,14 +390,68 @@ export const toolTokens = (messages: readonly SessionMessage[]): number =>
   uses(messages).reduce((sum, use) => sum + (use.text ? estimate(use.text) : 0), 0)
 
 // A guard asks the model to narrow a call that ate a lot last time: a whole
-// file read becomes a range, a noisy command gets its output trimmed. Only
-// these two have a smaller form to ask for.
+// file read becomes a range, a noisy command gets its output trimmed, a broad
+// Grep gets a limit, a WebFetch or MCP call gets narrowed or delegated.
 // A call smaller than this is not worth sending back
 export const GUARD_FLOOR = 1_000
+// Guards one project keeps; the oldest goes first
+export const MAX_GUARDS = 50
+// Inline badge threshold for heavy tool results
+export const HEAVY_TOOL_BADGE_FLOOR = 5_000
+
+const estimateStringBounded = (s: string): number =>
+  s.length <= 256_000 ? estimate(s) : Math.ceil(estimate(s.slice(0, 64_000)) * (s.length / 64_000))
+
+const TEXT_CAP = 262_144
+
+const extractText = (v: unknown, budget: { left: number; found: boolean }, depth = 0, seen = new Set<object>()): number => {
+  if (v === null || v === undefined || budget.left <= 0 || depth > 4) return 0
+  if (typeof v === 'string') {
+    budget.found = true
+    budget.left -= v.length
+    return estimateStringBounded(v)
+  }
+  if (typeof v === 'object') {
+    if (seen.has(v)) return 0
+    seen.add(v)
+    if (Array.isArray(v)) {
+      let sum = 0
+      for (let i = 0; i < v.length && i < 64 && budget.left > 0; i++) sum += extractText(v[i], budget, depth + 1, seen)
+      return sum
+    }
+    const rec = v as Record<string, unknown>
+    let sum = 0
+    for (const k of ['text', 'stdout', 'stderr', 'content', 'result'] as const) {
+      if (rec[k] !== undefined && budget.left > 0) sum += extractText(rec[k], budget, depth + 1, seen)
+    }
+    const file = rec.file
+    if (typeof file === 'object' && file !== null && (file as Record<string, unknown>).content !== undefined && budget.left > 0) {
+      sum += extractText((file as Record<string, unknown>).content, budget, depth + 1, seen)
+    }
+    return sum
+  }
+  return 0
+}
+
+// Fast, bounded token estimate for a tool.call result object rendered inline
+export const estimateOutput = (output: unknown): number => {
+  if (output === null || output === undefined) return 0
+  if (typeof output === 'string') return estimateStringBounded(output)
+  if (typeof output !== 'object') return 0
+  const budget = { left: TEXT_CAP, found: false }
+  const extracted = extractText(output, budget)
+  if (budget.found) return extracted
+  try {
+    const serialized = JSON.stringify(output)
+    return typeof serialized === 'string' ? estimateStringBounded(serialized) : 0
+  } catch {
+    return 0
+  }
+}
 
 export const guardOf = (eater: Eater): Guard | undefined => {
   const tokens = Math.round(eater.tokens / eater.count)
-  if ((eater.tool !== 'Read' && eater.tool !== 'Bash') || !eater.raw || tokens < GUARD_FLOOR) return undefined
+  if (!isGuardTool(eater.tool) || !eater.raw || tokens < GUARD_FLOOR) return undefined
   return { tool: eater.tool, key: eater.raw, label: eater.target, tokens }
 }
 
@@ -351,26 +464,203 @@ export const GUARD_TTL = 30 * 24 * 60 * 60_000
 // Two guards are one when they match the same calls; a Bash guard saved
 // before keys were normalized still matches
 const samePath = (a: string, b: string) => a === b || (isWindowsPath(a) && isWindowsPath(b) && windowsKey(a) === windowsKey(b))
-const sameKey = (g: Pick<Guard, 'tool' | 'key'>, tool: string, key: string) =>
-  g.tool === tool && (tool === 'Bash' ? bashKey(g.key) === bashKey(key) : samePath(g.key, key))
+const sameGrepKey = (a: string, b: string) => {
+  if (a === b) return true
+  const ai = a.indexOf('\u0000')
+  const bi = b.indexOf('\u0000')
+  if (ai < 0 || bi < 0) return false
+  return a.slice(0, ai) === b.slice(0, bi) && samePath(a.slice(ai + 1), b.slice(bi + 1))
+}
+export const sameKey = (g: Pick<Guard, 'tool' | 'key'>, tool: string, key: string) => {
+  if (g.tool !== tool) return false
+  if (tool === 'Read') return samePath(g.key, key)
+  if (tool === 'Bash') return bashKey(g.key) === bashKey(key)
+  if (tool === 'Grep') return sameGrepKey(g.key, key)
+  if (tool === 'WebFetch') return g.key.toLowerCase() === key.toLowerCase()
+  return g.key === key
+}
 export const isGuarded = (gs: readonly Guard[], g: Pick<Guard, 'tool' | 'key'>) => gs.some(x => sameKey(x, g.tool, g.key))
 
-// Whether a guard still stands: not left idle past its lifetime
-export const isLive = (g: Guard, now: number): boolean => now - (g.lastHit ?? g.at ?? now) < GUARD_TTL
+// Whether a guard still stands: repo-committed guards never expire; local ones
+// expire if left idle past their lifetime
+const rebasePath = (path: string, fromRoot: string, toRoot: string): string => {
+  const from = fromRoot.replace(/[\\/]+$/, '')
+  const to = toRoot.replace(/[\\/]+$/, '')
+  if (!from || !to || from === to) return path
+  if (isWindowsPath(from) && isWindowsPath(to) && windowsKey(from) === windowsKey(to)) return path
+  if (samePath(path, from)) return to
+  if (!isInside(path, from)) return path
+  const sep = to.includes('\\') && !to.includes('/') ? '\\' : '/'
+  const rel = path.slice(from.length + 1).replace(/[\\/]+/g, sep)
+  return `${to}${sep}${rel}`
+}
+
+// Rebase Read/Grep absolute paths between repository mainRoot and active worktree root
+export const rebaseGuardPaths = (gs: readonly Guard[], fromRoot: string, toRoot: string): Guard[] => {
+  const from = fromRoot.replace(/[\\/]+$/, '')
+  const to = toRoot.replace(/[\\/]+$/, '')
+  if (!from || !to || from === to) return [...gs]
+  if (isWindowsPath(from) && isWindowsPath(to) && windowsKey(from) === windowsKey(to)) return [...gs]
+  return gs.map(g => {
+    if (g.tool === 'Read') {
+      const nextKey = rebasePath(g.key, from, to)
+      return nextKey === g.key ? g : { ...g, key: nextKey }
+    }
+    if (g.tool === 'Grep') {
+      const sep = g.key.indexOf('\u0000')
+      if (sep < 0) return g
+      const pattern = g.key.slice(0, sep)
+      const path = g.key.slice(sep + 1)
+      if (!path) return g
+      const nextPath = rebasePath(path, from, to)
+      return nextPath === path ? g : { ...g, key: `${pattern}\u0000${nextPath}` }
+    }
+    return g
+  })
+}
+
+export const isLive = (g: Guard, now: number): boolean => g.source === 'repo' || now - (g.lastHit ?? g.at ?? now) < GUARD_TTL
 
 // Which guard, if any, a call runs into
 export const guardHit = (guards: readonly Guard[], call: { tool: string; input: Record<string, unknown> }, now = 0): Guard | undefined => {
   const i = call.input
   if (call.tool === 'Read' && (i.offset !== undefined || i.limit !== undefined || i.pages !== undefined)) return undefined
   if (call.tool === 'Bash' && NARROWED.test(str(i.command))) return undefined
+  if (call.tool === 'Grep' && (i.head_limit !== undefined || i.output_mode === 'files_with_matches' || i.output_mode === 'count')) return undefined
   const raw = rawOf(call)
   return raw ? guards.find(g => sameKey(g, call.tool, raw) && (now === 0 || isLive(g, now))) : undefined
 }
 
-export const guardMessage = (g: Guard, tokens = g.tokens): string =>
-  g.tool === 'Read'
-    ? `cc-side-context guard: reading all of ${g.label} costs ~${fmt(tokens)} tokens of context. Read only the part you need (offset/limit), or Grep for it first. If you really need the whole file, make the same call again.`
-    : `cc-side-context guard: \`${g.label}\` printed ~${fmt(tokens)} tokens last time. Narrow its output (| tail -n 40, | grep …, or > a file read in parts). If you need all of it, make the same call again.`
+export const guardMessage = (g: Guard, tokens = g.tokens): string => {
+  switch (g.tool) {
+    case 'Read':
+      return `cc-side-context guard: reading all of ${g.label} costs ~${fmt(tokens)} tokens of context. Read only the part you need (offset/limit), or Grep for it first. If you really need the whole file, make the same call again.`
+    case 'Bash':
+      return `cc-side-context guard: \`${g.label}\` printed ~${fmt(tokens)} tokens last time. Narrow its output (| tail -n 40, | grep …, or > a file read in parts). If you need all of it, make the same call again.`
+    case 'Grep':
+      return `cc-side-context guard: Grep \`${g.label}\` returned ~${fmt(tokens)} tokens last time. Narrow it with head_limit, output_mode: "files_with_matches", or a tighter path/glob. If you really need all of it, make the same call again.`
+    case 'WebFetch':
+      return `cc-side-context guard: WebFetch from ${g.label} returned ~${fmt(tokens)} tokens last time. Ask for a narrower extraction or run it in a subagent so only the answer lands here. If you really need all of it, make the same call again.`
+    default:
+      return `cc-side-context guard: ${toolLabel(g.tool)} returned ~${fmt(tokens)} tokens last time. Request fewer fields/a smaller page size, or run it in a subagent. If you really need all of it, make the same call again.`
+  }
+}
+
+const REPO_GUARDS_NOTE = 'Shared cc-side-context guards — install: /plugin marketplace add bcanozgur/cc-side-context'
+
+// Parse committable `.claude/side-context/guards.json`, resolving relative Read/Grep paths against cwd
+export const parseRepoGuards = (text: string, cwd = ''): Guard[] => {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return []
+  }
+  if (typeof parsed !== 'object' || parsed === null) return []
+  const obj = parsed as { version?: unknown; guards?: unknown }
+  if (obj.version !== 1 || !Array.isArray(obj.guards)) return []
+  const out: Guard[] = []
+  const base = cwd.replace(/[\\/]+$/, '')
+  for (const rawEntry of obj.guards) {
+    if (out.length >= MAX_GUARDS) break
+    if (typeof rawEntry !== 'object' || rawEntry === null) continue
+    const e = rawEntry as { tool?: unknown; key?: unknown; label?: unknown; tokens?: unknown }
+    if (typeof e.tool !== 'string' || !isGuardTool(e.tool)) continue
+    if (typeof e.key !== 'string' || !e.key.trim()) continue
+    let key = e.key
+    let defaultLabel = ''
+    if (e.tool === 'Read' && base && !isAbsolutePath(key)) {
+      const rel = key.replace(/^(?:\.\/|\.\\)+/, '').replace(/\\/g, '/')
+      key = `${base}/${rel}`
+    } else if (e.tool === 'Grep') {
+      const sep = key.indexOf('\u0000')
+      if (sep >= 0) {
+        const pattern = key.slice(0, sep)
+        const path = key.slice(sep + 1)
+        if (path && !isAbsolutePath(path) && base) {
+          const rel = path.replace(/^(?:\.\/|\.\\)+/, '').replace(/\\/g, '/')
+          key = `${pattern}\u0000${base}/${rel}`
+          defaultLabel = `${clip(pattern, 30)} in ${tail(rel)}`
+        } else {
+          defaultLabel = path ? `${clip(pattern, 30)} in ${short(path, cwd)}` : clip(pattern, 30)
+        }
+      } else {
+        defaultLabel = clip(key, 30)
+      }
+    }
+    const label =
+      typeof e.label === 'string' && e.label.trim()
+        ? e.label
+        : e.tool === 'Read'
+          ? short(key, cwd)
+          : e.tool === 'Grep'
+            ? defaultLabel
+            : e.tool.startsWith('mcp__')
+              ? toolLabel(key)
+              : key
+    const tokens = typeof e.tokens === 'number' && Number.isFinite(e.tokens) && e.tokens > 0 ? Math.round(e.tokens) : GUARD_FLOOR
+    if (!isGuarded(out, { tool: e.tool, key })) {
+      out.push({ tool: e.tool, key, label, tokens, source: 'repo' })
+    }
+  }
+  return out
+}
+
+// Serialize guards for `.claude/side-context/guards.json`, relativizing in-repo
+// Read/Grep paths to POSIX and skipping out-of-repo machine-local absolute paths
+export const serializeRepoGuardsDetailed = (
+  gs: readonly Guard[],
+  cwd = '',
+): { json: string; count: number; skipped: number } => {
+  const base = cwd.replace(/[\\/]+$/, '')
+  const entries: { tool: GuardTool; key: string; label: string; tokens: number }[] = []
+  let skipped = 0
+  for (const g of gs) {
+    if (entries.length >= MAX_GUARDS) break
+    if (!isGuardTool(g.tool) || !g.key) continue
+    let key = g.key
+    let label = g.label
+    if (g.tool === 'Read') {
+      if (base && isInside(g.key, base)) {
+        key = g.key.slice(base.length + 1).replace(/\\/g, '/')
+        label = short(key)
+      } else if (isAbsolutePath(g.key)) {
+        skipped++
+        continue
+      } else if (isAbsolutePath(label) || (base && label.includes(base))) {
+        label = short(key)
+      }
+    } else if (g.tool === 'Grep') {
+      const sep = g.key.indexOf('\u0000')
+      if (sep >= 0) {
+        const pattern = g.key.slice(0, sep)
+        const path = g.key.slice(sep + 1)
+        if (path) {
+          if (base && isInside(path, base)) {
+            const relPosix = path.slice(base.length + 1).replace(/\\/g, '/')
+            key = `${pattern}\u0000${relPosix}`
+            label = `${clip(pattern, 30)} in ${tail(relPosix)}`
+          } else if (isAbsolutePath(path)) {
+            skipped++
+            continue
+          } else if (isAbsolutePath(label) || (base && label.includes(base))) {
+            label = `${clip(pattern, 30)} in ${tail(path)}`
+          }
+        }
+      }
+    }
+    if (isGuarded(entries, { tool: g.tool, key })) continue
+    entries.push({ tool: g.tool, key, label, tokens: Math.round(g.tokens) })
+  }
+  return {
+    json: `${JSON.stringify({ _note: REPO_GUARDS_NOTE, version: 1, guards: entries }, null, 2)}\n`,
+    count: entries.length,
+    skipped,
+  }
+}
+
+// Serialize guards for `.claude/side-context/guards.json` with repo-relative POSIX paths
+export const serializeRepoGuards = (gs: readonly Guard[], cwd = ''): string => serializeRepoGuardsDetailed(gs, cwd).json
 
 const EDITS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit'])
 const uses = (messages: readonly SessionMessage[]) => messages.flatMap(m => (m.role === 'assistant' ? m.toolUses : []))
@@ -387,8 +677,10 @@ export const readFiles = (messages: readonly SessionMessage[]): string[] =>
 // Code's own opens with this line
 const SUMMARY = /^This session is being continued from a previous conversation/i
 
-// How a summary is recognized again later: its opening
-export const fingerprintOf = (text: string): string => text.slice(0, 200)
+// How a summary is recognized again later: its opening. A long text keeps its
+// length and both ends, so two long messages with the same opening differ
+export const fingerprintOf = (text: string): string =>
+  text.length <= 200 ? text : `${text.length}:${text.slice(0, 120)}:${text.slice(-80)}`
 
 const cleanOf = (text: string) => text.replace(/<(system-reminder|local-command-[a-z]+|command-[a-z]+)>[\s\S]*?<\/\1>/g, '').trim()
 
@@ -399,7 +691,7 @@ export const requestsOf = (messages: readonly SessionMessage[], summaries: reado
   messages
     .filter(m => m.role === 'user' && !(m.toolResults?.length))
     .map(m => cleanOf(m.text))
-    .filter(t => t.length > 0 && !SUMMARY.test(t) && !summaries.some(s => s.length > 0 && t.startsWith(s)))
+    .filter(t => t.length > 0 && !SUMMARY.test(t) && !summaries.some(s => s.length > 0 && ((s.length === 200 && t.startsWith(s)) || fingerprintOf(t) === s)))
 
 // The summaries a compaction wrote: the plain user messages afterwards that
 // were not there before
@@ -412,22 +704,81 @@ export const summariesOf = (before: readonly SessionMessage[], after: readonly S
     .map(fingerprintOf)
 }
 
-// The latest todo list's unfinished items
+const createdTaskId = (use: ToolUseSummary, fallback: string): string => {
+  if (typeof use.input.taskId === 'string' && use.input.taskId.trim()) return use.input.taskId.trim()
+  if (typeof use.input.id === 'string' && use.input.id.trim()) return use.input.id.trim()
+  if (typeof use.text === 'string' && use.text.trim()) {
+    const t = use.text.trim()
+    try {
+      const parsed = JSON.parse(t) as { id?: unknown; task?: { id?: unknown } }
+      const id = parsed.id ?? parsed.task?.id
+      if (typeof id === 'string' || typeof id === 'number') return String(id)
+    } catch {
+      // Plain-text TaskCreate result
+    }
+    const m = /(?:task\s*#?|#)(\d+)\b/i.exec(t)
+    if (m?.[1]) return m[1]
+  }
+  return fallback
+}
+
+// Unfinished items from both legacy TodoWrite and modern TaskCreate/TaskUpdate
 export const openTasks = (messages: readonly SessionMessage[]): string[] => {
-  const todo = uses(messages).filter(u => u.tool === 'TodoWrite').at(-1)
+  const allUses = uses(messages)
+  const out: string[] = []
+  const seen = new Set<string>()
+  const push = (label: string) => {
+    if (!seen.has(label)) {
+      seen.add(label)
+      out.push(label)
+    }
+  }
+
+  const todo = allUses.filter(u => u.tool === 'TodoWrite').at(-1)
   const list = Array.isArray(todo?.input.todos) ? (todo.input.todos as unknown[]) : []
-  return list.flatMap(t => {
-    if (typeof t !== 'object' || t === null) return []
+  for (const t of list) {
+    if (typeof t !== 'object' || t === null) continue
     const { content, status } = t as { content?: unknown; status?: unknown }
-    return typeof content === 'string' && status !== 'completed' ? [`${content}${status === 'in_progress' ? ' (in progress)' : ''}`] : []
-  })
+    if (typeof content === 'string' && status !== 'completed' && status !== 'deleted') {
+      push(`${content}${status === 'in_progress' ? ' (in progress)' : ''}`)
+    }
+  }
+
+  const tasks = new Map<string, { subject: string; status: string }>()
+  let nextSeq = 1
+  for (const u of allUses) {
+    if (u.tool === 'TaskCreate') {
+      const subject = str(u.input.subject) || str(u.input.title) || str(u.input.content)
+      if (!subject) continue
+      const id = createdTaskId(u, String(nextSeq++))
+      const status = typeof u.input.status === 'string' ? u.input.status : 'pending'
+      if (status === 'completed' || status === 'deleted') tasks.delete(id)
+      else tasks.set(id, { subject, status })
+    } else if (u.tool === 'TaskUpdate') {
+      const rawId = u.input.taskId ?? u.input.id
+      const id = typeof rawId === 'string' || typeof rawId === 'number' ? String(rawId).trim() : ''
+      if (!id) continue
+      const existing = tasks.get(id)
+      const status = typeof u.input.status === 'string' ? u.input.status : existing?.status ?? 'pending'
+      const subject = str(u.input.subject) || str(u.input.title) || str(u.input.content) || existing?.subject || ''
+      if (status === 'completed' || status === 'deleted') {
+        tasks.delete(id)
+      } else if (subject) {
+        tasks.set(id, { subject, status })
+      }
+    }
+  }
+  for (const task of tasks.values()) {
+    push(`${task.subject}${task.status === 'in_progress' ? ' (in progress)' : ''}`)
+  }
+  return out
 }
 
 const MAX_FILES = 25
 
 // What compaction is told to keep, on top of its own prompt
-export const preserveOf = (messages: readonly SessionMessage[]): string => {
-  const files = changedFiles(messages).slice(-MAX_FILES)
+export const preserveOf = (messages: readonly SessionMessage[], vcs?: VcsContext): string => {
+  const files = unique([...changedFiles(messages), ...(vcs?.changes.map(c => c.path) ?? [])]).slice(-MAX_FILES)
   return [
     'Keep in the summary, as specifically as possible:',
     "1. The user's goal, and every constraint, convention or preference they stated, word for word where short.",
@@ -435,6 +786,7 @@ export const preserveOf = (messages: readonly SessionMessage[]): string => {
     '3. Decisions made, and approaches tried and rejected (with the reason).',
     '4. Open tasks, and the exact next step.',
     '5. Commands that build, test or run the project.',
+    ...(vcs?.branch ? ['', `Branch: ${vcs.branch}`] : []),
     ...(files.length > 0 ? ['', 'Files changed this session:', ...files.map(f => `- ${f}`)] : []),
   ].join('\n')
 }
@@ -449,11 +801,28 @@ const section = (title: string, lines: string[], empty = 'none') =>
 // so it costs no tokens to write
 // `memo`: what earlier compactions left out of the transcript, the goal and
 // the summaries they wrote
-export const handoffOf = (messages: readonly SessionMessage[], when: string, memo: Memo = { summaries: [] }): string => {
+// `vcs`: the working copy's branch, revision, changes and diff, when known
+export const handoffOf = (messages: readonly SessionMessage[], when: string, memo: Memo = { summaries: [] }, vcs?: VcsContext): string => {
   const now = requestsOf(messages, memo.summaries)
   const goal = memo.goal ?? now[0]
   const asks = memo.goal ? [memo.goal, ...now.filter(a => a !== memo.goal)] : now
-  const answer = messages.filter(m => m.role === 'assistant' && m.text.trim()).at(-1)?.text.trim() ?? ''
+  const assistantTexts = messages.filter(m => m.role === 'assistant' && m.text.trim()).map(m => m.text.trim())
+  const lastAnswer = assistantTexts.at(-1) ?? ''
+  const prevSubstantive =
+    lastAnswer.length > 0 && lastAnswer.length < 120
+      ? [...assistantTexts.slice(0, -1)].reverse().find(t => t.length >= 120)
+      : undefined
+  const answer = prevSubstantive
+    ? clip(`${clipTail(prevSubstantive, Math.max(80, 1500 - lastAnswer.length - 3))} — ${lastAnswer}`, 1500)
+    : clip(lastAnswer, 1500)
+  const gitLines = vcs
+    ? [
+        ...(vcs.branch ? [`- Branch: ${vcs.branch}`] : []),
+        ...(vcs.revision ? [`- Revision: ${vcs.revision}`] : []),
+        ...(vcs.diffSummary ? [`- Diff: ${vcs.diffSummary}`] : []),
+        ...vcs.changes.slice(0, MAX_FILES).map(c => `- ${c.path} (${c.state})`),
+      ]
+    : []
   return [
     `# Handoff · ${when}`,
     '',
@@ -463,9 +832,10 @@ export const handoffOf = (messages: readonly SessionMessage[], when: string, mem
     ...section('Goal', goal ? [clip(goal, 800)] : []),
     ...section('Latest requests', asks.slice(1).slice(-3).map(a => `- ${clip(a, 300)}`)),
     ...section('Open tasks', openTasks(messages).map(t => `- [ ] ${t}`)),
+    ...(gitLines.length > 0 ? section('Git state', gitLines) : []),
     ...section('Files changed', changedFiles(messages).slice(-MAX_FILES).map(f => `- ${f}`)),
     ...section('Files read', readFiles(messages).slice(-MAX_FILES).map(f => `- ${f}`)),
-    ...section('Where it stopped', answer ? [clip(answer, 1500)] : []),
+    ...section('Where it stopped', answer ? [answer] : []),
   ].join('\n')
 }
 

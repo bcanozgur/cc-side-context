@@ -1,7 +1,8 @@
 import type { Snapshot } from '../types'
-import { fmt } from './analysis'
+import { fmt, limitName } from './analysis'
 import { type Ui, barOf, budgetOf, statusOf } from './pane'
 import { meterBox, tickOf } from './pane-web'
+import { deriveRunway, deriveTurnZeroAudit, formatResetIn } from './viewmodel'
 
 // The strip above the prompt: one row with the verdict, the fill and the room
 // left, so the context can be watched without the pane taking a column. The
@@ -20,11 +21,22 @@ export type StripData = {
   // Whether a turn of the main thread is running, so the meter holds still
   isRunning: boolean
   now: number
+  // Whether this conversation is fresh (for Turn-0 setup audit)
+  fresh?: boolean | null
+  // Whether inline bloat badges & Turn-0 audit hints are enabled
+  inlineBadges?: boolean
+  // When the prompt cache goes cold, or null before anything was cached
+  cacheEnd?: number | null
+  // Effective prompt-cache lifetime in ms (so 5m API caches only warn near expiry)
+  cacheTtlMs?: number
+  // Context history for short-runway warning pill
+  history?: readonly number[]
 }
 
 export type StripActions = {
   details: () => void
   compact: () => void
+  handoff?: () => void
 }
 
 // The terminal's bar: the pane's, one row tall, a quarter of the row wide
@@ -36,7 +48,7 @@ const METER = { BH: 16, H: 32 } as const
 const LENS = { zoom: 5, tall: 1.8, width: 72 } as const
 // Its width in pixels, from the room the strip has: what the row's words and
 // buttons leave of it, in cells some seven pixels wide at the least
-const meterWidth = (columns: number, taken: number) => Math.max(160, Math.min(520, columns * 4, (columns - taken) * 7))
+const meterWidth = (columns: number, taken: number) => Math.max(84, Math.min(420, columns * 4, (columns - taken) * 7))
 
 export const drawStrip = (ui: Ui, d: StripData, actions: StripActions) => {
   const { Box, Text, Button } = ui
@@ -69,11 +81,39 @@ export const drawStrip = (ui: Ui, d: StripData, actions: StripActions) => {
   const room = budget - snap.tokens
   const canCompact = status.pressure >= 0.8 && !d.compacting
 
+  const extras: { text: string; color?: 'warning' | 'error' }[] = []
+  const warnMs = d.cacheTtlMs !== undefined && d.cacheTtlMs < 15 * 60_000 ? 90_000 : 5 * 60_000
+  const hasCache = d.cacheEnd !== null && d.cacheEnd !== undefined && snap.tokens >= 20_000 && !d.isRunning
+  const isCold = hasCache && d.now >= (d.cacheEnd as number)
+  if (hasCache) {
+    if (isCold) {
+      extras.push({ text: isWeb ? 'cache cold' : 'cache cold · w handoff', color: 'warning' })
+    } else if ((d.cacheEnd as number) - d.now <= warnMs) {
+      extras.push({ text: `cache ${Math.max(1, Math.ceil(((d.cacheEnd as number) - d.now) / 60_000))}m`, color: 'warning' })
+    }
+  }
+  const canHandoff = isCold && !d.compacting && actions.handoff !== undefined
+  const hot = snap.limits.find(l => l.percent >= 80)
+  if (hot) {
+    const reset = formatResetIn(hot.resetsAt, d.now)
+    extras.push({
+      text: `${limitName(hot.kind)} ${Math.round(hot.percent)}%${reset ? ` · ${reset}` : ''}`,
+      color: hot.percent >= 100 ? 'error' : 'warning',
+    })
+  }
+  const runway = d.history ? deriveRunway(d.history, budget, snap.tokens) : undefined
+  if (runway && runway.turnsLeft !== null && runway.turnsLeft > 0 && runway.turnsLeft <= 8) {
+    extras.push({ text: `~${runway.turnsLeft} turns` })
+  }
+  const extrasText = extras.map(x => ` · ${x.text}`).join('')
+
   const meter = () => {
     if (isWeb) {
-      // The verdict and its share, the scale's figures, the figures, the buttons,
-      // the gaps between
-      const W = meterWidth(d.columns, status.text.length + 8 + 3 + tickOf(snap.window).length + 2 + figures.length + 1 + (canCompact ? 12 : 0) + 18)
+      // The verdict and its share, the figures, the buttons, the gaps between
+      const W = meterWidth(
+        d.columns,
+        status.text.length + 8 + 2 + figures.length + extrasText.length + 1 + (canCompact ? 12 : 0) + (canHandoff ? 11 : 0) + 18,
+      )
       return (
         <Box flexShrink={0}>
           {meterBox(ui, {
@@ -85,6 +125,7 @@ export const drawStrip = (ui: Ui, d: StripData, actions: StripActions) => {
             ...METER,
             lens: LENS,
             isFull: false,
+            showTicks: false,
             alt: `${share}% of the ${fmt(snap.window)} window in use, limit at ${fmt(budget)}`,
             turn: { isRunning: d.isRunning, now: d.now },
           })}
@@ -107,7 +148,9 @@ export const drawStrip = (ui: Ui, d: StripData, actions: StripActions) => {
 
   // On the desktop the scale beside the bar gives the window, so the words
   // keep what is left and of which limit, the one its pin marks
-  const figures =
+  const audit = d.inlineBadges !== false ? deriveTurnZeroAudit(snap, d.fresh ?? null) : null
+  const auditNote = audit ? `Setup ${fmt(audit.setupTokens)} (${audit.topName} ${fmt(audit.topTokens)})` : undefined
+  const baseFigures =
     room >= 0
       ? isWeb
         ? `${fmt(room)} left of ${tickOf(budget)}`
@@ -115,6 +158,7 @@ export const drawStrip = (ui: Ui, d: StripData, actions: StripActions) => {
       : isWeb
         ? `${fmt(-room)} over ${tickOf(budget)}`
         : `${fmt(-room)} over ${fmt(budget)}`
+  const figures = auditNote && (isWeb || d.columns >= 95) ? `${baseFigures} · ${auditNote}` : baseFigures
   // A narrow terminal keeps the verdict and the buttons, and drops the rest first
   const isNarrow = !isWeb && d.columns < 70
   // On the desktop a faint rule parts the verdict, the meter and the room
@@ -139,9 +183,18 @@ export const drawStrip = (ui: Ui, d: StripData, actions: StripActions) => {
         {!isNarrow && rule('rule-room')}
         {!isNarrow && (
           <Box flexShrink={1} minWidth={0} overflow="hidden">
-            <Text dimColor wrap="truncate-end">
-              {figures}
-            </Text>
+            {extras.length === 0 ? (
+              <Text dimColor wrap="truncate-end">
+                {figures}
+              </Text>
+            ) : (
+              <Text dimColor wrap="truncate-end">
+                {figures}
+                {extras.map(x => (
+                  <Text color={x.color} dimColor={x.color === undefined}>{` · ${x.text}`}</Text>
+                ))}
+              </Text>
+            )}
           </Box>
         )}
       </Box>
@@ -152,6 +205,15 @@ export const drawStrip = (ui: Ui, d: StripData, actions: StripActions) => {
               <Button key="compact" label="Compact" variant="primary" onPress={actions.compact} />
             ) : (
               <Button key="compact" label="compact" plain onPress={actions.compact} />
+            )}
+          </Box>
+        )}
+        {canHandoff && (
+          <Box key="handoff" marginLeft={1}>
+            {isWeb ? (
+              <Button key="handoff" label="Handoff" variant="secondary" onPress={actions.handoff!} />
+            ) : (
+              <Button key="handoff" label="handoff" plain dimColor onPress={actions.handoff!} />
             )}
           </Box>
         )}

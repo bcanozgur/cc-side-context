@@ -1,6 +1,6 @@
 {
   "name": "cc-side-context",
-  "version": "0.12.2",
+  "version": "0.14.0",
   "description": "See what is eating your Claude Code context, live in a side pane, and fix it in one key: top context eaters, prompt-cache countdown, compaction that keeps your decisions, handoff notes",
   "author": { "name": "bcanozgur", "url": "https://github.com/bcanozgur" },
   "homepage": "https://github.com/bcanozgur/cc-side-context",
@@ -27,6 +27,30 @@
       "description": "How long the prompt cache lives, for the countdown. auto follows the expiry Claude Code reports (2.1.335 and newer); on an older Claude Code it follows promptCacheTtl and the cache env vars, and otherwise takes 1h on a subscription within its limits and 5m on an API key or usage credits.",
       "default": "auto",
       "options": ["auto", "5m", "1h"]
+    },
+    "cacheNotify": {
+      "type": "boolean",
+      "title": "Pre-expiry cache alert (1h)",
+      "description": "Send an OS notification ~3 minutes before a 1-hour prompt cache expires while idle (at 25k+ tokens).",
+      "default": true
+    },
+    "cacheNotify5m": {
+      "type": "boolean",
+      "title": "Pre-expiry cache alert (5m)",
+      "description": "Also send an OS notification ~90 seconds before a 5-minute API-key prompt cache expires while idle (at 25k+ tokens).",
+      "default": false
+    },
+    "inlineBadges": {
+      "type": "boolean",
+      "title": "Inline bloat badges & Turn-0 audit",
+      "description": "Show a quiet 1-line token badge under heavy tool results (5k+ tokens), a Turn-0 setup audit hint, and pane-closed context hints.",
+      "default": true
+    },
+    "spillThreshold": {
+      "type": "number",
+      "title": "Output auto-spill threshold (tokens)",
+      "description": "Automatically spill Bash, Grep, WebFetch, and MCP outputs at or above this estimated token count to .claude/side-context/spills/ (redacted, 0600, gitignored, auto-pruned after 24h / 50 MB) and keep a deterministic head + matched errors/warnings + tail preview. Read, Edit, and Write are never intercepted. 0 turns it off.",
+      "default": 20000
     }
   }
 }

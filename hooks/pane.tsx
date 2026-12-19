@@ -1,39 +1,38 @@
 import type { Color, EngineInterface, RenderChildren } from 'claude-code'
 
-import type { Guard, Item, Live, Picker, Row, Snapshot } from '../types'
-import { GUARD_FLOOR, agoOf, eaterLabel, fitWidth, fmt, guardOf, isGuarded, limitName, widthOf } from './analysis'
+import type { Item, Row, Snapshot } from '../types'
+import { agoOf, eaterLabel, fitWidth, fmt, guardOf, isGuarded, limitName, widthOf } from './analysis'
+import {
+  type PaneData,
+  budgetOf,
+  bufferOf,
+  derivePaneView,
+  formatResetIn,
+  formatRunwayText,
+  isHeavy,
+  labelOf,
+  nextGuard,
+  ruleOf,
+  scaled,
+  shownEaters,
+  sparklineText,
+  statusOf,
+} from './viewmodel'
+
+export { budgetOf, bufferOf, isHeavy, labelOf, nextGuard, ruleOf, scaled, shownEaters, statusOf }
+export type { PaneData } from './viewmodel'
 
 // Drawing the pane: everything here is read from the figures handed in, and
 // every press goes back through `actions`
 
 export const TITLE = 'Context'
 const LIST_SIZE = 8
-
-// What each /context row is called, the size past which it is unusually
-// large, and what to do about it. Matched on the row's name with "(deferred)" stripped.
-type Rule = { test: RegExp; label: string; limit?: number; fix?: string }
-const RULES: Rule[] = [
-  { test: /^system prompt/i, label: 'System prompt', limit: 8_000, fix: 'Long output style or --append-system-prompt' },
-  { test: /^system tools/i, label: 'Built-in tools', limit: 40_000, fix: 'Many tool schemas loaded up front' },
-  { test: /^mcp tools/i, label: 'MCP tools', limit: 10_000, fix: 'Disable unused servers in /mcp' },
-  { test: /^mcp server instructions/i, label: 'MCP instructions', limit: 3_000, fix: 'An MCP server sends long instructions' },
-  { test: /^custom agents/i, label: 'Subagents', limit: 3_000, fix: 'Shorten agent descriptions' },
-  { test: /^memory files/i, label: 'Memory (CLAUDE.md, rules)', limit: 8_000, fix: 'Trim large CLAUDE.md / rules files' },
-  { test: /^skills/i, label: 'Skills', limit: 8_000, fix: 'Disable unused plugins in /plugin' },
-  { test: /^slash commands/i, label: 'Slash commands', limit: 3_000 },
-  { test: /^messages/i, label: 'Conversation', fix: 'Press c to compact, or w to hand off and /clear' },
-  { test: /^autocompact buffer/i, label: 'Compact reserve' },
-  { test: /^free space/i, label: 'Free' },
-]
 const ITEM_LIMIT = { memory: 3_000, mcp: 1_500, skills: 800 } as const
 
 // The bar's parts, and the marks of the In context rows they stand for
 export const SETUP_COLOR: Color = 'suggestion'
 export const CONVERSATION_COLOR: Color = 'claude'
 export const TURN_COLOR: Color = 'text'
-
-export const ruleOf = (name: string): Rule | undefined => RULES.find(r => r.test.test(name.replace(/\s*\(deferred\)\s*$/i, '')))
-export const labelOf = (name: string) => ruleOf(name)?.label ?? name.replace(/\s*\(deferred\)\s*$/i, '')
 
 // Each part of the context has a colour of its own, shared by its dot and its
 // stretch of the meter, in the host's own hues where it has one (tools blue,
@@ -60,8 +59,6 @@ export const OTHER = '#8c939c'
 export const BUFFER = { name: 'Autocompact buffer', color: '#5f6b7a' } as const
 // In the terminal's cells: a denser shade than the pale window past the mark
 export const BUFFER_CELL: { glyph: string; color: Color } = { glyph: '▒', color: 'subtle' }
-export const bufferOf = (snap: Pick<Snapshot, 'compactAt' | 'window'>): number =>
-  snap.compactAt !== undefined && snap.compactAt > 0 && snap.compactAt < snap.window ? snap.window - snap.compactAt : 0
 export const colorOf = (name: string): string => PART[labelOf(name)] ?? OTHER
 
 // The plan's bars, coloured by how much is spent, as QuotaWarmer colours its
@@ -69,53 +66,12 @@ export const colorOf = (name: string): string => PART[labelOf(name)] ?? OTHER
 // The track is the fill's own colour, faint
 export const usageColor = (percent: number): string => (percent >= 80 ? '#b53333' : percent >= 50 ? '#c96e51' : '#2c84db')
 
-// Where the pane starts to worry: auto-compact, or sooner the quality budget,
-// past which long conversations tend to lose track of early details
-export const budgetOf = (snap: Pick<Snapshot, 'compactAt' | 'window'>, quality: number): number => {
-  const compact = snap.compactAt ?? snap.window
-  return quality > 0 ? Math.min(compact, quality) : compact
-}
-
-// The verdict the page's pane and the strip both lead with
-export const statusOf = (snap: Snapshot, quality: number, compacting: boolean): { color: Color; text: string; pressure: number } => {
-  const budget = budgetOf(snap, quality)
-  const isQualityFirst = budget < (snap.compactAt ?? snap.window)
-  const pressure = budget > 0 ? snap.tokens / budget : 0
-  if (compacting) return { color: 'claude', text: 'Compacting', pressure }
-  if (pressure >= 1) return { color: 'error', text: 'Over', pressure }
-  if (pressure >= 0.8) return { color: 'error', text: isQualityFirst ? 'Time to compact' : 'Near auto-compact', pressure }
-  if (pressure >= 0.5) return { color: 'warning', text: 'Filling up', pressure }
-  return { color: 'success', text: 'Healthy', pressure }
-}
-
-// Conversation is "too big" once it holds over half of the budget
-export const isHeavy = (r: Row, snap: Snapshot, quality: number): boolean => {
-  if (r.kind !== 'used') return false
-  if (/^messages/i.test(r.name)) return r.tokens > budgetOf(snap, quality) * 0.5
-  const limit = ruleOf(r.name)?.limit
-  return limit !== undefined && r.tokens > limit
-}
-
 // /context's glyphs: a full square, a partly full one (under 0.7), free, reserve
 const GLYPH = { full: '⛁', partial: '⛀', free: '⛶', buffer: '⛝' } as const
 export const glyphOf = (kind: Row['kind'] | undefined, fullness = 1): string =>
   kind === 'free' ? GLYPH.free : kind === 'buffer' ? GLYPH.buffer : fullness < 0.7 ? GLYPH.partial : GLYPH.full
 
 export const top = (items: Item[]): Item[] => [...items].sort((a, b) => b.tokens - a.tokens).slice(0, LIST_SIZE)
-
-// The eaters at the size the last exact count suggests
-export const scaled = (live: Pick<Live, 'eaters' | 'scale'>) => live.eaters.map(e => ({ ...e, tokens: Math.round(e.tokens * live.scale) }))
-
-// The eaters worth a row: a hundredth of the budget, and never under what a
-// guard takes, so x only ever guards a row in the list
-export const shownEaters = (live: Pick<Live, 'eaters' | 'scale' | 'snapshot'>, quality: number) => {
-  const floor = live.snapshot ? Math.max(GUARD_FLOOR, budgetOf(live.snapshot, quality) * 0.01) : GUARD_FLOOR
-  return scaled(live).filter(e => e.tokens >= floor)
-}
-
-// The biggest eater that can be guarded and is not yet
-export const nextGuard = (eaten: readonly Parameters<typeof guardOf>[0][], gs: readonly Guard[]): Guard | undefined =>
-  eaten.map(guardOf).find(g => g !== undefined && !isGuarded(gs, g))
 
 // The terminal's bar, cut into runs of one glyph and colour: what was loaded
 // at the start, the conversation, and the latest turn at its growing end,
@@ -174,35 +130,13 @@ export const barOf = (
   return { runs, parts }
 }
 
-export type PaneData = {
-  live: Live
-  expanded: boolean
-  storage: boolean
-  compacting: boolean
-  guards: Guard[]
-  picker: Picker
-  now: number
-  columns: number
-  // Drawn in the desktop app, whose proportional font runs glyphs wider than a cell
-  desktop?: boolean
-  // The surface drawing it: every one but the terminal lays the tree out as
-  // HTML, and gets the page's own layout (pane-web.tsx)
-  surface?: string
-  // The rows a docked pane has, so the actions can sit at its foot
-  rows?: number
-  // The rows any surface gives the body, so the web pane keeps its footer at the bottom
-  bodyRows?: number
-  quality: number
-  // When the prompt cache goes cold, or null before anything was cached
-  cacheEnd: number | null
-  // Whether a turn of the main thread is running, so the meter holds still
-  isRunning?: boolean
-}
-
 export type PaneActions = {
   compact: () => void
   handoff: () => void
+  confirmHandoffFresh?: () => void
+  cancelHandoffConfirm?: () => void
   guard: () => void
+  cycleGuard?: () => void
   toggleExpanded: () => void
   toggleStorage: () => void
   exact: () => void
@@ -232,11 +166,12 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
     )
   }
 
+  const view = derivePaneView(d, 'terminal')
   // An estimate counts some rows well above what /context finds (tool schemas
   // most), so only the exact count may say a row is too large; an estimate
   // can only raise the question
-  const isExact = snap.detail === 'full'
-  const flagGlyph = isExact ? '*' : '?'
+  const { isExact, budget, isQualityFirst, hasMark, markLabel, inWindow, deferred, inUse, conversation, setup, setupTokens, flagged } = view
+  const flagGlyph = isExact ? '*' : '~'
   const flagColor = isExact ? 'error' : 'warning'
 
   // Lines truncate rather than wrap, so resizing keeps the pane's height;
@@ -259,7 +194,7 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
     dim?: boolean
   }) => {
     const mark = props.mark ?? '  '
-    const value = `${props.flag ? `${flagGlyph} ` : ''}${props.value ?? ''}`
+    const value = `${props.flag ? (flagGlyph === '~' ? '~' : `${flagGlyph} `) : ''}${props.value ?? ''}`
     // The gap is laid out by flex, not padded with spaces, so the number stays
     // flush right in a proportional font too
     return (
@@ -308,12 +243,8 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
 
   // Pressure is measured against the budget, not the raw window; the bar is
   // the whole window, with the budget a mark on it
-  const budget = budgetOf(snap, d.quality)
-  const isQualityFirst = budget < (snap.compactAt ?? snap.window)
-  const hasMark = budget < snap.window
-  const markLabel = isQualityFirst ? 'quality limit' : 'auto-compact'
-  const pressure = budget > 0 ? snap.tokens / budget : 0
-  const status = d.compacting
+  const pressure = view.pressure
+  const status: { color: Color; text: string } = d.compacting
     ? { color: 'claude', text: '◌ Compacting' }
     : pressure >= 0.8
       ? { color: 'error', text: isQualityFirst ? '● Time to compact' : '● Near compact' }
@@ -321,13 +252,6 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
         ? { color: 'warning', text: '● Filling' }
         : { color: 'success', text: '● Healthy' }
 
-  const inWindow = snap.rows.filter(r => r.kind !== 'deferred')
-  const deferred = snap.rows.filter(r => r.kind === 'deferred')
-  const flagged = inWindow.filter(r => isHeavy(r, snap, d.quality))
-  const inUse = inWindow.filter(r => r.kind === 'used')
-  const conversation = inUse.find(r => /^messages/i.test(r.name))
-  const setup = inUse.filter(r => r !== conversation).sort((a, b) => b.tokens - a.tokens)
-  const setupTokens = setup.reduce((sum, r) => sum + r.tokens, 0)
   const change = d.live.delta
 
   // One bar as long as the window, so its end reads as the window's end, split
@@ -346,14 +270,12 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
   const pale = '░'
   const mark = d.desktop ? '█' : '┃'
   const cells = d.desktop ? Math.max(1, Math.floor((width * 0.95) / 1.6)) : width
-  const { runs, parts } = barOf(snap, { setupTokens, change, budget, cells, mark, markColor: status.color as Color })
-  const room = budget - snap.tokens
+  const { runs, parts } = barOf(snap, { setupTokens, change, budget, cells, mark, markColor: status.color })
+  const room = view.room
 
   // Every message sends the whole conversation again: cheap while the prompt
   // cache holds it, paid in full once it lapses
-  const end = d.cacheEnd
-  const left = end === null ? 0 : end - d.now
-  const isCold = end !== null && left <= 0
+  const { end, left, isCold } = view.cache
   const meter = [
     ...(end === null ? [] : [isCold ? 'cache cold' : `cache ${Math.max(1, Math.ceil(left / 60_000))}m`]),
     ...(snap.cost !== undefined && snap.cost >= 0.01 ? [`$${snap.cost.toFixed(2)}`] : []),
@@ -450,8 +372,7 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
   }
 
   // Past sessions to resume, offered only before the first message
-  const canResume = d.live.fresh === true
-  const picker = canResume ? d.picker : ({ state: 'closed' } as Picker)
+  const { canResume, picker } = view
   const resumeView = () =>
     card(
       'Resume a session',
@@ -474,15 +395,16 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
       'claude',
     )
 
-  const all = scaled(d.live)
-  const eaten = shownEaters(d.live, d.quality)
+  const all = view.allEaters
+  const eaten = view.eaten
   // What x would guard, marked on its row so the press has a visible target
-  const guardTarget = isStorage ? undefined : nextGuard(eaten, d.guards)
+  const guardTarget = isStorage ? undefined : view.guardTarget
   const canGuard = guardTarget !== undefined
   const time = new Date(snap.at).toTimeString().slice(0, 5)
-  const footer = `${isExact ? 'Exact count' : 'Estimate'} · ${time}`
+  const saved = d.savedTokens && d.savedTokens > 0 ? ` · saved ~${fmt(d.savedTokens)}` : ''
+  const footer = `${isExact ? 'Exact count' : 'Estimate'} · ${time}${saved}`
   // Of the window, as Claude Code's own status line counts it
-  const percent = Math.round((snap.tokens / (snap.window || 1)) * 100)
+  const percent = view.percent
   // What is left before the mark, or how far past it; the window's room when
   // there is no mark
   const roomText = (before: number) =>
@@ -560,6 +482,30 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
           </Box>
         </Box>
       )}
+      {/* Burn-rate sparkline and turns-left runway once history has at least 2 points */}
+      {(() => {
+        if (view.runway.points.length < 2) return undefined
+        const runwayText = formatRunwayText(view.runway)
+        return (
+          <Box flexDirection="column" width={width}>
+            <Box width={width} justifyContent="space-between">
+              <Box flexShrink={0}>
+                <Text dimColor>Context growth</Text>
+              </Box>
+              {runwayText !== '' && (
+                <Box flexShrink={1} paddingLeft={1}>
+                  <Text dimColor wrap="truncate-end">
+                    {runwayText}
+                  </Text>
+                </Box>
+              )}
+            </Box>
+            <Text color={view.pressure >= 1 ? 'error' : view.pressure >= 0.8 ? 'warning' : 'success'}>
+              {sparklineText(view.runway.points, Math.max(snap.window, view.budget), Math.min(24, Math.max(8, width)))}
+            </Text>
+          </Box>
+        )
+      })()}
       {/* Set apart from the bar and its key: these are the session's, not the window's */}
       {meter.length > 0 && (
         <Box width={width} marginTop={1}>
@@ -585,7 +531,7 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
   // Each row's share of what is in context, as the desktop pane writes it.
   // Conversation and Setup keep the bar's colours, as its key; each part of
   // the setup hangs from a line under it, in its colour on the desktop meter
-  const inContext = inUse.reduce((sum, r) => sum + r.tokens, 0)
+  const inContext = view.inContext
   const partShare = (tokens: number) => {
     if (inContext <= 0 || tokens <= 0) return ''
     const p = (tokens / inContext) * 100
@@ -617,8 +563,8 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
       {setup.length > 0 &&
         line({ mark: '■ ', markColor: SETUP_COLOR, label: 'Setup', detail: 'loaded at start', value: kilo(setupTokens), share: partShare(setupTokens), isShareBold: true })}
       {setup.map((r, i) => row(r, i === setup.length - 1 ? 'last' : 'mid'))}
-      {bufferOf(snap) > 0 &&
-        line({ mark: '▒ ', markColor: BUFFER_CELL.color, label: 'Buffer', detail: 'kept free for auto-compact', value: kilo(bufferOf(snap)), share: '', dim: true })}
+      {view.buffer > 0 &&
+        line({ mark: '▒ ', markColor: BUFFER_CELL.color, label: 'Buffer', detail: 'kept free for auto-compact', value: kilo(view.buffer), share: '', dim: true })}
     </Box>,
     undefined,
     fmt(inContext),
@@ -653,24 +599,7 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
   // What to do now, one line read from the state; its button is drawn at
   // full strength and the rest dim, so the next step stands out
   // In the desktop pane's words: a few words, then dim what the press does
-  const next: { text: string; detail?: string; color?: Color; press?: string } = d.compacting
-    ? { text: 'Keeping your goal, rules and decisions…', color: 'claude' }
-    : canResume && picker.state === 'closed'
-      ? { text: 'Pick up a past session?', press: 'resume' }
-      : pressure >= 0.8
-        ? { text: 'Compact before answers slip', detail: 'keeps your goal, rules and decisions', color: 'error', press: 'compact' }
-        : flagged.length > 0 && !isExact
-          ? { text: '? rows may be large: count exactly', color: 'warning', press: 'exact' }
-          : pressure >= 0.5 && canGuard
-            ? {
-                text: 'One output takes a lot of room',
-                detail: `x asks Claude to ${guardTarget?.tool === 'Read' ? 'read only a range' : 'trim it'} next time`,
-                color: 'warning',
-                press: 'guard',
-              }
-            : pressure >= 0.5
-              ? { text: 'Hand off before it gets tight', detail: 'writes a note a fresh session starts from', color: 'warning', press: 'handoff' }
-              : { text: 'Nothing to do now' }
+  const next = view.nextStep ?? { text: 'Nothing to do now' }
 
   // Plain buttons, `c: compact`: the hotkey in the accent colour, no brackets.
   // Guard stays in its place when there is nothing to guard, drawn dim, so
@@ -685,9 +614,13 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
   // bar each at the foot, coloured as the desktop pane colours them (blue,
   // orange from half, red from 80%), the rest of its run a thin rule
   const planBars = () => {
-    const shown = snap.limits.map(l => ({ name: limitName(l.kind), p: Math.max(0, Math.min(100, Math.round(l.percent))) }))
-    // "Plan " and, for each, its name, a space, the bar, " 100%" and a gap
-    const fixed = 5 + shown.reduce((sum, l) => sum + widthOf(l.name) + 1 + 5 + 2, 0)
+    const shown = snap.limits.map(l => ({
+      name: limitName(l.kind),
+      p: Math.max(0, Math.min(100, Math.round(l.percent))),
+      reset: formatResetIn(l.resetsAt, d.now),
+    }))
+    // "Plan " and, for each, its name, a space, the bar, " 100%", optional " · 22m", and a gap
+    const fixed = 5 + shown.reduce((sum, l) => sum + widthOf(l.name) + 1 + 5 + (l.reset ? widthOf(` · ${l.reset}`) : 0) + 2, 0)
     const cells = Math.max(4, Math.floor((width - fixed) / Math.max(1, shown.length)))
     return (
       <Box width={width}>
@@ -702,6 +635,7 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
                 <Text color={fill}>{'━'.repeat(filled)}</Text>
                 <Text color="subtle">{'─'.repeat(cells - filled)}</Text>
                 <Text color={l.p >= 50 ? fill : undefined} dimColor={l.p < 50}>{` ${l.p}%`.padStart(5)}</Text>
+                {l.reset !== '' && <Text dimColor>{` · ${l.reset}`}</Text>}
               </Text>
             )
           })}
@@ -730,6 +664,7 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
           {button('compact', 'c', d.compacting ? 'compacting…' : 'compact', actions.compact)}
           {button('handoff', 'w', 'handoff', actions.handoff)}
           {!isStorage && button('guard', 'x', 'guard', actions.guard, !canGuard)}
+          {!isStorage && view.unguardedCount >= 2 && actions.cycleGuard && button('cycleGuard', ']', 'next target', actions.cycleGuard)}
           {button('details', 'e', d.expanded ? 'less' : 'more', actions.toggleExpanded)}
           {/* The finer tools wait behind "more", so the everyday row stays short */}
           {(d.expanded || isStorage) && button('storage', 's', isStorage ? 'list' : 'grid', actions.toggleStorage)}
@@ -766,6 +701,22 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
       {!isStorage && d.expanded && list('Largest MCP tools', snap.mcp, ITEM_LIMIT.mcp)}
       {!isStorage && d.expanded && list('Largest skills', snap.skills, ITEM_LIMIT.skills)}
       <Box flexGrow={1} />
+      {d.handoffConfirm &&
+        card(
+          'Handoff saved',
+          <Box flexDirection="column">
+            <Text wrap="wrap">Handoff saved (copied). Start fresh?</Text>
+            <Box width={width} flexWrap="wrap">
+              <Box marginRight={2}>
+                <Button key="handoff-fresh" hotkey="y" label="y: start fresh" onPress={actions.confirmHandoffFresh ?? (() => undefined)} />
+              </Box>
+              <Box marginRight={2}>
+                <Button key="handoff-keep" hotkey="n" label="n: keep" onPress={actions.cancelHandoffConfirm ?? (() => undefined)} />
+              </Box>
+            </Box>
+          </Box>,
+          'claude',
+        )}
       {controls}
     </Box>
   )
