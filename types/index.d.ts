@@ -89,6 +89,22 @@ export type Live = {
   // engine has none until the first response, and its estimate may be taken
   // before the conversation is in place. Dropped once a response reports one.
   seed: number | null
+  // Held after a compaction or rewind until the next response of the new window
+  // arrives: keeps a stale pre-compact fill (or an un-installed breakdown) from
+  // overwriting the updated meter.
+  compacted?: {
+    id?: number
+    kind: 'compact' | 'rewind'
+    before?: number
+    after?: number
+    counted?: boolean
+    compactSeen?: boolean
+    postSeen?: boolean
+    startSeen?: boolean
+  }
+  // Set after a compaction, rewind, or model switch until the next response
+  // arrives: keeps refresh() from restoring the previous window's promptCache.
+  cacheStale?: boolean
 }
 
 // A past session of this project, as the resume list shows it

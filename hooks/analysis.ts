@@ -252,6 +252,9 @@ const fold = (into: Map<string, Eater>, m: SessionMessage, cwd: string, shared: 
 const sizeOf = (m: SessionMessage): number =>
   estimate(m.text) + m.toolUses.reduce((sum, u) => sum + estimate(JSON.stringify(u.input) ?? '') + (u.text ? estimate(u.text) : 0), 0)
 
+// Rough token count of a transcript's messages
+export const messageTokens = (messages: readonly SessionMessage[]): number => messages.reduce((sum, m) => sum + sizeOf(m), 0)
+
 const signatureOf = (m: SessionMessage | undefined): string =>
   m ? `${m.role}:${m.text.length}:${m.toolUses.map(u => `${u.tool_use_id}:${u.text?.length ?? -1}`).join(',')}` : ''
 

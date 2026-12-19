@@ -16,6 +16,7 @@ import {
   guardMessage,
   handoffOf,
   isLive,
+  messageTokens,
   padWidth,
   preserveOf,
   requestsOf,
@@ -102,6 +103,8 @@ const filled = (l: Live, context: SessionContextUsage): Partial<Live> => {
     snapshot: l.snapshot === null ? null : { ...l.snapshot, tokens, percent: percentOf(tokens, l.snapshot.window) },
     stats: { ...l.stats, peak: Math.max(l.stats.peak, tokens) },
     seed: null,
+    compacted: undefined,
+    cacheStale: undefined,
   }
 }
 
@@ -184,6 +187,13 @@ const scaleOf = (snap: Snapshot): number | undefined => {
 // Bumped each time the conversation is replaced (/clear, /resume): a reading
 // begun before is of the old one, and is dropped rather than written over the new
 let generation = 0
+// Bumped whenever a fresh fill or compaction/rewind/model-switch lands: an
+// in-flight refresh() started before it is dropped rather than overwriting it
+let fillSeq = 0
+// Identifies each compaction initiated by compact() or session.compact so
+// nested classic hooks (PostCompact, SessionStart) cannot double-count it
+let compactSeq = 0
+let activeCompactId: number | null = null
 
 // What the setup loaded at start takes in a breakdown's rows: every row in
 // use but the conversation. Every request sends it, whatever the conversation
@@ -200,21 +210,89 @@ export const setupOf = (snap: Pick<Snapshot, 'rows'> | null): number => (snap ? 
 // 20.6k, then 131k at its first reply, the setup's 108k all at once
 export const wholeOf = (tokens: number, setup: number): number => (tokens < setup ? tokens + setup : tokens)
 
+// A snapshot adjusted to a post-compaction token count: updates the total,
+// percent, Messages row, Free space and grid legend so every view reflects
+// the compaction before a fresh breakdown arrives
+const compactedSnapshot = (snap: Snapshot, after: number): Snapshot => {
+  const setup = setupIn(snap.rows)
+  const conversation = Math.max(0, after - setup)
+  const buffer = snap.rows.filter(r => r.kind === 'buffer').reduce((sum, r) => sum + r.tokens, 0)
+  const free = Math.max(0, snap.window - after - buffer)
+  const rows = snap.rows.map(r => {
+    if (r.kind === 'used' && /^messages/i.test(r.name)) return { ...r, tokens: conversation }
+    if (r.kind === 'free') return { ...r, tokens: free }
+    return r
+  })
+  const legend = snap.legend.map(l => {
+    if (/^messages/i.test(l.name)) return { ...l, tokens: conversation, percent: snap.measuredAgainst > 0 ? (conversation / snap.measuredAgainst) * 100 : 0 }
+    if (/^free/i.test(l.name)) return { ...l, tokens: free, percent: snap.measuredAgainst > 0 ? (free / snap.measuredAgainst) * 100 : 0 }
+    return l
+  })
+  return {
+    ...snap,
+    tokens: after,
+    percent: percentOf(after, snap.window),
+    rows,
+    legend,
+    counted: after,
+  }
+}
+
+// Before the first response of a compacted window, apiUsage is null and the
+// breakdown's total reflects the shortened transcript. A non-null apiUsage
+// (for a compaction) or a total still near the pre-compact/pre-rewind fill
+// means the breakdown still reflects the old conversation. A rewind keeps real
+// apiUsage from the earlier turn, so non-null apiUsage is valid there once
+// totalTokens has dropped.
+export const isStaleBreakdown = (b: SessionContextUsage['breakdown'], compacted: NonNullable<Live['compacted']>): boolean => {
+  if (!b) return true
+  if (compacted.kind === 'compact' && b.apiUsage !== null) return true
+  if (compacted.before !== undefined && compacted.after !== undefined && compacted.after < compacted.before && b.totalTokens >= compacted.before * 0.9) return true
+  return false
+}
+
+const isStaleFill = (tokens: number, compacted: NonNullable<Live['compacted']>): boolean =>
+  compacted.before !== undefined && (compacted.after === undefined || compacted.after < compacted.before) && tokens >= compacted.before * 0.9
+
+const afterOf = (tokensAfter: number | undefined, messages: readonly SessionMessage[], l: Pick<Live, 'snapshot' | 'scale'>): number | undefined => {
+  const raw = tokensAfter ?? (messages.length > 0 ? Math.round(messageTokens(messages) * l.scale) : undefined)
+  return raw === undefined ? undefined : wholeOf(raw, setupOf(l.snapshot))
+}
+
 const refresh = async ($: EngineInterface, detail: Snapshot['detail']) => {
   const gen = generation
+  const seq = fillSeq
   const usage = await $.session.usage({ breakdown: detail })
   const now = await $.clock.now()
-  const { seed } = await read($, live)
+  if (gen !== generation || seq !== fillSeq) return
+  const { seed, compacted, snapshot: prev } = await read($, live)
+  const b = usage.context.breakdown
+  const setup = setupIn(b?.categories ?? [])
   // Until its first response a resumed conversation has no fill of its own:
   // the transcript's last one stands in, not the estimate, with the setup
   // put back where that figure is the conversation's alone
-  const seeded = usage.context.tokens === undefined && seed !== null ? wholeOf(seed, setupIn(usage.context.breakdown?.categories ?? [])) : undefined
+  const seeded = usage.context.tokens === undefined && seed !== null ? wholeOf(seed, setup) : undefined
   const context = seeded !== undefined ? { ...usage.context, tokens: seeded, percent: undefined } : usage.context
-  const next = toSnapshot(context, detail, now, usage)
+  let next: Snapshot
+  const freshAfterCompact = compacted !== undefined && !isStaleBreakdown(b, compacted)
+  if (compacted) {
+    // Until the first response of the compacted window arrives, any reported
+    // context.tokens belongs to the pre-compact window: ignore it.
+    const unmeasured = { ...usage.context, tokens: undefined, percent: undefined }
+    if (freshAfterCompact && b) {
+      next = toSnapshot(unmeasured, detail, now, usage)
+    } else {
+      const base = b ? toSnapshot(unmeasured, detail, now, usage) : prev
+      const fallback = compacted.after ?? prev?.tokens
+      next = base && fallback !== undefined ? compactedSnapshot(base, wholeOf(fallback, setup)) : toSnapshot(unmeasured, detail, now, usage)
+    }
+  } else {
+    next = toSnapshot(context, detail, now, usage)
+  }
   const scale = detail === 'full' ? scaleOf(next) : undefined
-  if (gen !== generation) return
+  if (gen !== generation || seq !== fillSeq) return
   await patch($, l => ({
-    ...cacheOf(usage),
+    ...(l.cacheStale ? {} : cacheOf(usage)),
     // A seed made whole replaces itself where the figures took it as it was
     ...(seeded !== undefined && seed !== null && seeded !== seed
       ? {
@@ -223,6 +301,7 @@ const refresh = async ($: EngineInterface, detail: Snapshot['detail']) => {
           history: l.history[l.history.length - 1] === seed ? [...l.history.slice(0, -1), seeded] : l.history,
         }
       : {}),
+    ...(l.compacted && freshAfterCompact ? { compacted: { ...l.compacted, after: next.tokens } } : {}),
     snapshot: next,
     stats: { ...l.stats, peak: Math.max(l.stats.peak, next.tokens) },
     // The trend starts from the first reading, not from the first turn after it
@@ -243,9 +322,24 @@ const scan = async ($: EngineInterface, messages?: readonly SessionMessage[]) =>
   if (!fresh) await closePicker($)
 }
 
-// Both at once, in the background: a failed read leaves the last figures up
+// Both at once, in the background: a failed read leaves the last figures up.
+// If the very first reading fails (e.g. desktop session still binding), retry
+// once shortly rather than waiting for the 30s tick.
+let retryScheduled = false
 const remeasure = ($: EngineInterface, detail: Snapshot['detail'] = 'summary') => {
-  void refresh($, detail).catch(() => undefined)
+  void refresh($, detail).catch(() => {
+    void read($, live)
+      .then(l => {
+        if (retryScheduled || l.snapshot !== null) return
+        retryScheduled = true
+        $.clock.after(2_000, () => {
+          retryScheduled = false
+          void refresh($, detail).catch(() => undefined)
+          void scan($).catch(() => undefined)
+        })
+      })
+      .catch(() => undefined)
+  })
   void scan($).catch(() => undefined)
 }
 
@@ -262,6 +356,7 @@ let stripShown = false
 let reading = false
 let readAgain = false
 let readEaters = false
+let readSeq = 0
 const readSoon = async ($: EngineInterface, eaters = true) => {
   readEaters ||= eaters
   if (reading) {
@@ -269,15 +364,16 @@ const readSoon = async ($: EngineInterface, eaters = true) => {
     return
   }
   reading = true
+  const run = ++readSeq
   try {
     do {
       readAgain = false
       const withEaters = readEaters
       readEaters = false
       await Promise.all([refresh($, 'summary').catch(() => undefined), withEaters ? scan($).catch(() => undefined) : undefined])
-    } while (readAgain)
+    } while (readAgain && readSeq === run)
   } finally {
-    reading = false
+    if (readSeq === run) reading = false
   }
 }
 
@@ -287,8 +383,9 @@ const readSoon = async ($: EngineInterface, eaters = true) => {
 const stepped = async ($: EngineInterface) => {
   const usage = await $.session.usage()
   const at = await $.clock.now()
+  fillSeq++
   // Each request rewrites the cache, so a long turn never lets it go cold
-  await patch($, l => ({ ...filled(l, usage.context), ...cacheOf(usage), lastReply: at, warned: { ...l.warned, cold: false } }))
+  await patch($, l => ({ ...filled(l, usage.context), ...cacheOf(usage), cacheStale: undefined, lastReply: at, warned: { ...l.warned, cold: false } }))
   // The grid keeps /context's own count, recounted at most once a minute
   const open = await isOpen($)
   if (open && !(await read($, storage))) await readSoon($)
@@ -299,26 +396,139 @@ const stepped = async ($: EngineInterface) => {
 // and the fill stays unreported until the next response: a reading taken
 // straight away still sees the old one. The pane takes core's own count now
 // and measures again once the new conversation is in place.
-const settle = async ($: EngineInterface, before?: number, after?: number) => {
-  if (after !== undefined) {
+const settle = async (
+  $: EngineInterface,
+  before?: number,
+  after?: number,
+  kind?: 'compact' | 'rewind',
+  meta: { id?: number; counted?: boolean; compactSeen?: boolean; postSeen?: boolean; startSeen?: boolean } = {},
+) => {
+  const isReset = kind !== undefined
+  if (isReset) {
+    isRunning = false
+    fillSeq++
+  }
+  if (isReset || after !== undefined) {
     await patch($, l => ({
-      snapshot: l.snapshot === null ? null : { ...l.snapshot, tokens: after, percent: percentOf(after, l.snapshot.window) },
-      delta: before === undefined ? 0 : after - before,
-      last: after,
-      history: [...l.history, after].slice(-HISTORY),
-      warned: { ...l.warned, quality: false },
+      ...(isReset
+        ? {
+            compacted: {
+              kind,
+              ...(before !== undefined ? { before } : {}),
+              ...(after !== undefined ? { after } : {}),
+              ...meta,
+            },
+            // A compacted or rewound conversation has no warm cache yet; drop
+            // the pre-compact reply timestamp so onTick does not fire a false
+            // "Prompt cache expired" toast.
+            lastReply: null,
+            promptCache: undefined,
+            cacheStale: true,
+          }
+        : {}),
+      ...(after !== undefined
+        ? {
+            snapshot: l.snapshot === null ? null : compactedSnapshot(l.snapshot, after),
+            delta: before === undefined ? 0 : after - before,
+            last: after,
+            history: [...l.history, after].slice(-HISTORY),
+            warned: { ...l.warned, quality: false, ...(isReset ? { cold: false } : {}) },
+          }
+        : isReset
+          ? { warned: { ...l.warned, cold: false } }
+          : {}),
     }))
   }
   $.clock.after(500, () => remeasure($))
+}
+
+// Records or merges a compaction atomically inside update($, live, ...), so
+// even when classic hooks (PostCompact, SessionStart) fire during session.compact's
+// next() — where read($, live) may still see a pre-next() snapshot — the latest
+// state is always consulted and compactions/history are never double-counted.
+const recordCompaction = async (
+  $: EngineInterface,
+  opts: {
+    seenKey: 'compactSeen' | 'postSeen' | 'startSeen'
+    id?: number | null
+    before?: number
+    after?: number
+    preferAfter?: boolean
+    scheduleRemeasure?: boolean
+  },
+) => {
+  isRunning = false
+  fillSeq++
+  await patch($, l => {
+    const c = l.compacted
+    const sameActive = opts.id !== undefined && opts.id !== null && c?.id === opts.id
+    const sameFinished = (opts.id === undefined || opts.id === null) && c?.kind === 'compact' && !c[opts.seenKey]
+    if (c && (sameActive || sameFinished)) {
+      const needsCount = !c.counted
+      const nextAfter = opts.after !== undefined && (opts.preferAfter || c.after === undefined) ? opts.after : c.after
+      const applyAfter = nextAfter !== undefined && nextAfter !== c.after
+      const prevHadAfter = c.after !== undefined
+      const baseBefore = opts.before ?? c.before
+      return {
+        ...(needsCount ? { stats: { ...l.stats, compactions: l.stats.compactions + 1 } } : {}),
+        compacted: {
+          ...c,
+          ...(opts.before !== undefined && c.before === undefined ? { before: opts.before } : {}),
+          ...(nextAfter !== undefined ? { after: nextAfter } : {}),
+          counted: true,
+          [opts.seenKey]: true,
+        },
+        ...(applyAfter
+          ? {
+              snapshot: l.snapshot === null ? null : compactedSnapshot(l.snapshot, nextAfter),
+              delta: baseBefore === undefined ? 0 : nextAfter - baseBefore,
+              last: nextAfter,
+              history: (prevHadAfter && l.history.length > 0 ? [...l.history.slice(0, -1), nextAfter] : [...l.history, nextAfter]).slice(-HISTORY),
+              warned: { ...l.warned, quality: false, cold: false },
+            }
+          : {}),
+      }
+    }
+    const before = opts.before ?? l.snapshot?.tokens
+    const after = opts.after
+    return {
+      stats: { ...l.stats, compactions: l.stats.compactions + 1 },
+      compacted: {
+        kind: 'compact' as const,
+        ...(opts.id !== undefined && opts.id !== null ? { id: opts.id } : {}),
+        ...(before !== undefined ? { before } : {}),
+        ...(after !== undefined ? { after } : {}),
+        counted: true,
+        [opts.seenKey]: true,
+      },
+      lastReply: null,
+      promptCache: undefined,
+      cacheStale: true,
+      ...(after !== undefined
+        ? {
+            snapshot: l.snapshot === null ? null : compactedSnapshot(l.snapshot, after),
+            delta: before === undefined ? 0 : after - before,
+            last: after,
+            history: [...l.history, after].slice(-HISTORY),
+            warned: { ...l.warned, quality: false, cold: false },
+          }
+        : { warned: { ...l.warned, cold: false } }),
+    }
+  })
+  if (opts.scheduleRemeasure !== false) $.clock.after(500, () => remeasure($))
 }
 
 // The conversation was replaced: readings of the old one still in flight are
 // dropped, and the figures start over (from what is known of the new one)
 const restart = async ($: EngineInterface, from: Partial<Live> = {}) => {
   generation++
+  fillSeq++
+  readSeq++
   reading = false
   readAgain = false
+  readEaters = false
   measuring = false
+  isRunning = false
   await update($, live, () => ({ ...FRESH, ...from }))
   await closePicker($)
   remeasure($)
@@ -446,7 +656,7 @@ const pick = async ($: EngineInterface, id: string) => {
   }
 }
 
-const isOpen = async ($: EngineInterface) => (await $.ui.panes()).some(p => p.id === PANE)
+const isOpen = async ($: EngineInterface) => (await paneOf($))?.isShown === true
 
 // The strip learns of the pane opening and closing here, and of the person's
 // own close mark from `ui.close`
@@ -668,16 +878,19 @@ const reasonOf = (err: unknown) => (err instanceof Error ? err.message : String(
 const compact = async ($: EngineInterface) => {
   if (await read($, compacting)) return
   await update($, compacting, () => true)
-  let figures: { before?: number; after?: number } = {}
+  const startedId = ++compactSeq
+  activeCompactId = startedId
+  let figures: { before?: number; after?: number; done?: boolean } = {}
   try {
     const messages = await $.session.messages()
     const result = await $.session.compact({ instructions: preserveOf(messages) })
     if (result.skip !== undefined) $.ui.toast(`Not compacted: ${result.skip}`)
     else {
-      const before = result.tokensBefore
-      const after = result.tokensAfter === undefined ? undefined : wholeOf(result.tokensAfter, setupOf((await read($, live)).snapshot))
-      figures = { before, after }
-      await patch($, l => ({ stats: { ...l.stats, compactions: l.stats.compactions + 1 } }))
+      const l = await read($, live)
+      const before = result.tokensBefore ?? l.snapshot?.tokens
+      const after = afterOf(result.tokensAfter, result.messages, l)
+      figures = { before, after, done: true }
+      await recordCompaction($, { seenKey: 'compactSeen', id: startedId, before, after, preferAfter: true })
       await remember($, messages, result.messages)
       $.ui.toast(before !== undefined && after !== undefined ? `Compacted ${fmt(before)} → ${fmt(after)}; decisions and changed files kept` : 'Compacted')
     }
@@ -685,6 +898,7 @@ const compact = async ($: EngineInterface) => {
     // The desktop app runs a headless session, where compaction only exists as a
     // /compact command. Run it as if typed; the hook below adds the keep-list.
     if (/headless/i.test(reasonOf(err))) {
+      if (activeCompactId === startedId) activeCompactId = null
       try {
         $.ui.toast('Compacting with the keep-list…')
         await $.command.run({ command: 'compact' })
@@ -694,8 +908,8 @@ const compact = async ($: EngineInterface) => {
       }
     } else $.ui.toast(`Compaction failed: ${reasonOf(err)}`, { timeoutMs: 10_000 })
   } finally {
+    if (activeCompactId === startedId) activeCompactId = null
     await update($, compacting, () => false)
-    await settle($, figures.before, figures.after)
   }
 }
 
@@ -874,7 +1088,12 @@ export const register: Register = (on, options) => {
   on('session.measure', async ($, e, next) => {
     if (e.changed.includes('context')) {
       const tokens = e.context.tokens
-      if (tokens !== undefined) await patch($, l => ({ ...filled(l, e.context), history: [...l.history, tokens].slice(-HISTORY) }))
+      const prev = await read($, live)
+      const stale = tokens !== undefined && prev.compacted !== undefined && isStaleFill(tokens, prev.compacted)
+      if (tokens !== undefined && !stale) {
+        fillSeq++
+        await patch($, l => ({ ...filled(l, e.context), history: [...l.history, tokens].slice(-HISTORY) }))
+      }
       if (await isOpen($)) {
         // The grid stands for /context, so it keeps /context's own count, taken
         // again now and then; the list is redrawn from the free estimate
@@ -889,7 +1108,7 @@ export const register: Register = (on, options) => {
       // One warning on crossing the quality budget, again only after dropping back
       const l = await read($, live)
       const limit = l.snapshot?.compactAt ?? l.snapshot?.window ?? e.context.window
-      if (tokens !== undefined && quality > 0 && quality < limit) {
+      if (tokens !== undefined && !stale && quality > 0 && quality < limit) {
         const over = tokens >= quality
         if (over && !l.warned.quality) {
           $.ui.toast(`Context passed ${fmt(quality)}, the quality limit: long conversations start losing early details. Compact keeps your decisions; a handoff starts fresh.`, {
@@ -933,8 +1152,73 @@ export const register: Register = (on, options) => {
         warned: { ...FRESH.warned, cold: e.prompt_cache_likely_expired === true },
       })
       settle($)
+    } else if (e.source === 'compact') {
+      isRunning = false
+      await update($, compacting, () => false)
+      const l = await read($, live)
+      const raw = typeof e.context_tokens === 'number' && e.context_tokens > 0 ? e.context_tokens : undefined
+      const msgs = raw === undefined ? await $.session.messages().catch(() => []) : []
+      const after = raw !== undefined ? wholeOf(raw, setupOf(l.snapshot)) : afterOf(undefined, msgs, l)
+      await recordCompaction($, { seenKey: 'startSeen', id: activeCompactId, before: l.snapshot?.tokens, after })
+      remeasure($)
     }
     return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // Runs once a compaction's new conversation is installed: catches desktop or
+  // headless compactions whose session.compact hook returned before the new
+  // transcript was in place (or without tokensAfter)
+  on('classic.PostCompact', async ($, e, next) => {
+    isRunning = false
+    await update($, compacting, () => false)
+    const l = await read($, live)
+    const summary = typeof e.compact_summary === 'string' && e.compact_summary.length > 0 ? Math.round(estimate(e.compact_summary) * l.scale) : undefined
+    const msgs = summary === undefined ? await $.session.messages().catch(() => []) : []
+    const after = summary !== undefined ? wholeOf(summary, setupOf(l.snapshot)) : afterOf(undefined, msgs, l)
+    await recordCompaction($, { seenKey: 'postSeen', id: activeCompactId, before: l.snapshot?.tokens, after })
+    remeasure($)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // A model switch changes the window, auto-compact threshold and invalidates
+  // the previous model's prompt cache
+  on('classic.PostModelSwitch', async ($, e, next) => {
+    if (e.source !== 'resume' && e.from_model !== e.to_model) {
+      fillSeq++
+      await patch($, l => ({ lastReply: null, promptCache: undefined, cacheStale: true, warned: { ...l.warned, cold: false } }))
+      remeasure($)
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // Settings edited mid-session (/autocompact, promptCacheTtl, MCP/skills)
+  on('classic.ConfigChange', async ($, e, next) => {
+    await readPin($).catch(() => undefined)
+    remeasure($)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // A turn cut short by Esc or an API error never reaches turn.complete
+  on('classic.Interrupt', async ($, e, next) => {
+    isRunning = false
+    if (e.reason === 'rewind') remeasure($)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('classic.StopFailure', async ($, e, next) => {
+    isRunning = false
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // A rewind swaps the transcript to an earlier point without session.end
+  on('session.load', async ($, e, next) => {
+    const result = await next(e)
+    if (result.skip === undefined && e.messages !== undefined) {
+      const l = await read($, live)
+      const after = e.messages.length === 0 ? setupOf(l.snapshot) : afterOf(undefined, e.messages, l)
+      await settle($, l.snapshot?.tokens, after, 'rewind')
+    }
+    return result
   }).catch(($, e, next) => next(e))
 
   // The first message ends the chance to resume: the button goes, and a list
@@ -966,7 +1250,7 @@ export const register: Register = (on, options) => {
     if (!e.agentId) {
       isRunning = false
       const at = await $.clock.now()
-      await patch($, l => ({ lastReply: at, warned: { ...l.warned, cold: false } }))
+      await patch($, l => ({ lastReply: at, cacheStale: undefined, warned: { ...l.warned, cold: false } }))
       await update($, tick, () => at)
       if (await isOpen($)) void scan($).catch(() => undefined)
     }
@@ -977,19 +1261,34 @@ export const register: Register = (on, options) => {
   // drop: the person's own rules, the files changed, the decisions, the next step
   on('session.compact', async ($, e, next) => {
     const isOurs = (e.instructions ?? '').includes(PRESERVE_MARK)
+    const track = e.trigger !== 'precompute' && !e.agentId && !isOurs
     const instructions = smartCompact && !isOurs && e.messages.length > 0 ? [e.instructions, preserveOf(e.messages)].filter(Boolean).join('\n\n') : e.instructions
-    const result = await next({ ...e, instructions })
-    // The pane's own compaction counts itself once it has the figures
-    if (e.trigger !== 'precompute' && !e.agentId && result.skip === undefined) {
-      if (!isOurs) await patch($, l => ({ stats: { ...l.stats, compactions: l.stats.compactions + 1 } }))
-      const l = await read($, live)
-      const after = result.tokensAfter === undefined ? undefined : wholeOf(result.tokensAfter, setupOf(l.snapshot))
-      // Nobody asked for this one: say so, or the meter's fall reads as a fault
-      if (e.trigger === 'auto') $.ui.toast(autoCompactNote(l, result.tokensBefore, after, smartCompact), { timeoutMs: 10_000 })
-      await remember($, e.messages, result.messages).catch(() => undefined)
-      await settle($, result.tokensBefore, after)
+    const startedId = track ? ++compactSeq : null
+    if (track) {
+      activeCompactId = startedId
+      await update($, compacting, () => true)
     }
-    return result
+    try {
+      const result = await next({ ...e, instructions })
+      // The pane's own compaction counts itself once it has the figures
+      if (e.trigger !== 'precompute' && !e.agentId && result.skip === undefined) {
+        const l = await read($, live)
+        const before = result.tokensBefore ?? l.snapshot?.tokens
+        const after = afterOf(result.tokensAfter, result.messages, l)
+        // Nobody asked for this one: say so, or the meter's fall reads as a fault
+        if (e.trigger === 'auto') $.ui.toast(autoCompactNote(l, before, after, smartCompact), { timeoutMs: 10_000 })
+        await remember($, e.messages, result.messages).catch(() => undefined)
+        if (!isOurs) {
+          await recordCompaction($, { seenKey: 'compactSeen', id: startedId, before, after, preferAfter: true })
+        }
+      }
+      return result
+    } finally {
+      if (track) {
+        if (activeCompactId === startedId) activeCompactId = null
+        await update($, compacting, () => false)
+      }
+    }
     // A failure here must never stop the compaction itself
   }).catch(($, e, next) => next(e))
 
@@ -1023,7 +1322,8 @@ export const register: Register = (on, options) => {
     stripShown = true
     const l = await read($, live)
     const snapshot = l.snapshot
-    const isPaneOpen = await read($, paneOpen)
+    void (await read($, paneOpen))
+    const isPaneOpen = await isOpen($)
     const surface = (await isDesktop($)) ? 'desktop' : e.surface
     // The terminal docks the pane beside the transcript, where it already
     // shows all the strip would: the strip waits until it is closed

@@ -104,17 +104,24 @@ export const steadyMeter = (
   m: Parameters<typeof meterSource>[0],
   turn: { isRunning: boolean; now: number },
 ): string => {
-  const source = meterSource(m)
   const last = held.get(slot)
-  if (last === undefined || last.source === source) {
-    if (last === undefined) held.set(slot, { source, tokens: m.snap.tokens, W: m.W, at: turn.now })
-    return source
+  if (
+    last !== undefined &&
+    turn.isRunning &&
+    last.W === m.W &&
+    turn.now - last.at < HOLD.ms &&
+    Math.abs(m.snap.tokens - last.tokens) < Math.max(1, m.snap.window) * HOLD.share
+  ) {
+    return last.source
   }
-  const isSmall = Math.abs(m.snap.tokens - last.tokens) < Math.max(1, m.snap.window) * HOLD.share
-  if (turn.isRunning && isSmall && last.W === m.W && turn.now - last.at < HOLD.ms) return last.source
-  held.set(slot, { source, tokens: m.snap.tokens, W: m.W, at: turn.now })
+  const source = meterSource(m)
+  if (last === undefined || last.source !== source) {
+    held.set(slot, { source, tokens: m.snap.tokens, W: m.W, at: turn.now })
+  }
   return source
 }
+
+const escXml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
 // The parts along the meter in tokens, the setup largest first, then the
 // conversation and the latest turn; and the whole the meter spans
@@ -123,14 +130,21 @@ const partsOf = (snap: Snapshot, delta: number) => {
   const conversation = inUse.find(r => /^messages/i.test(r.name))
   const setup = inUse.filter(r => r !== conversation).sort((a, b) => b.tokens - a.tokens)
   const total = inUse.reduce((sum, r) => sum + r.tokens, 0)
-  // The rows are an estimate of the same whole: scaled to the measured total
+  // The rows are an estimate of the same whole: scaled to the measured total.
+  // Before a breakdown arrives, draw the measured fill as conversation so the
+  // meter is not empty while the readout shows a non-zero share.
   const ratio = total > 0 ? snap.tokens / total : 0
   const turn = Math.max(0, Math.min(delta, (conversation?.tokens ?? 0) * ratio))
-  const parts = [
-    ...setup.map(r => ({ name: labelOf(r.name), tokens: r.tokens * ratio, color: colorOf(r.name) })),
-    ...(conversation ? [{ name: 'Conversation', tokens: conversation.tokens * ratio - turn, color: colorOf(conversation.name) }] : []),
-    ...(conversation && turn > 0 ? [{ name: 'Latest turn', tokens: turn, color: lighter(colorOf(conversation.name)) }] : []),
-  ].filter(p => p.tokens > 0)
+  const parts =
+    total > 0
+      ? [
+          ...setup.map(r => ({ name: labelOf(r.name), tokens: r.tokens * ratio, color: colorOf(r.name) })),
+          ...(conversation ? [{ name: 'Conversation', tokens: conversation.tokens * ratio - turn, color: colorOf(conversation.name) }] : []),
+          ...(conversation && turn > 0 ? [{ name: 'Latest turn', tokens: turn, color: lighter(colorOf(conversation.name)) }] : []),
+        ].filter(p => p.tokens > 0)
+      : snap.tokens > 0
+        ? [{ name: 'Conversation', tokens: snap.tokens, color: colorOf('Messages') }]
+        : []
   // The buffer sits at the window's end; where the context has run into it,
   // the context is drawn over it
   const span = Math.max(snap.window, snap.tokens, 1)
@@ -245,7 +259,7 @@ const drawMeter = (m: { snap: Snapshot; delta: number; budget: number; W: number
           `<rect width="${w}" height="${LH}" rx="${LH / 2}" fill="#1c1c1e" fill-opacity=".9" stroke="#ffffff" stroke-opacity=".14"/>` +
           `<circle cx="10" cy="${LH / 2}" r="3.5" fill="${p.color}"/>` +
           `<text x="18" y="${LH / 2 + 3.5}" fill="#f5f5f7" font-size="10" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif" xml:space="preserve">` +
-          `<tspan font-weight="600">${p.name}</tspan>` +
+          `<tspan font-weight="600">${escXml(p.name)}</tspan>` +
           (form.size ? (isRed ? `<tspan fill="#ff8a80">  ${p.size}</tspan>` : `<tspan fill-opacity=".72">  ${p.size}</tspan>`) : '') +
           (form.note ? `<tspan ${p.isBuffer ? 'fill-opacity=".72"' : 'fill="#ff8a80"'}>${form.note}</tspan>` : '') +
           `</text></g>`,

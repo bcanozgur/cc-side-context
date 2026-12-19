@@ -4,8 +4,8 @@ import type { TestBody } from 'claude-code/testing'
 
 import { EaterIndex, GUARD_TTL, agoOf, bashKey, commandOf, eatersOf, estimate, fitWidth, guardHit, projectSlug, targetOf, titleOf, widthOf } from '../hooks/analysis'
 import { shownEaters } from '../hooks/pane'
-import { unfollowOffset } from '../hooks/pane-web'
-import { autoCompactNote, cacheEndOf, pinOf, setupOf, wholeOf, windowOf } from '../hooks/register'
+import { meterSource, unfollowOffset } from '../hooks/pane-web'
+import { autoCompactNote, cacheEndOf, isStaleBreakdown, pinOf, setupOf, wholeOf, windowOf } from '../hooks/register'
 
 const PANE = 'side-context'
 const START = { cwd: '/tmp', surface: 'terminal', isInteractive: true } as const
@@ -68,7 +68,7 @@ const transcript: SessionMessage[] = [
 ]
 
 // The engine beneath the plugin: a pane list it keeps, and the usage above
-const engine = (on: On, current: SessionUsage = usage, messages: () => SessionMessage[] = () => transcript) => {
+const engine = (on: On, current: SessionUsage = usage, messages: () => SessionMessage[] = () => transcript, readUsage?: () => SessionUsage) => {
   const panes: UiPane[] = []
   const toasts: string[] = []
   const breakdowns: (string | undefined)[] = []
@@ -87,7 +87,7 @@ const engine = (on: On, current: SessionUsage = usage, messages: () => SessionMe
   on('command.register', () => ({ value: { command: 'side-context' } }))
   on('session.usage', (_$, e) => {
     breakdowns.push((e as { breakdown?: string } | undefined)?.breakdown)
-    return { value: current }
+    return { value: readUsage ? readUsage() : current }
   })
   on('session.messages', () => ({ value: messages() }))
   on('ui.toast', (_$, e) => {
@@ -1563,4 +1563,325 @@ test('a compacted conversation forked or resumed counts its setup before its fir
   expect(wholeOf(20_600, 108_000)).toBe(128_600)
   expect(wholeOf(131_000, 108_000)).toBe(131_000)
   expect(setupOf(null)).toBe(0)
+})
+
+test('on the desktop the strip refreshes after /compact even when usage stays stale until the next reply', async ($, on) => {
+  const current = compactWindow(184_000)
+  // Desktop may keep reporting the pre-compact apiUsage until the next reply
+  const staleUsage = { input_tokens: 184_000, output_tokens: 500, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+  current.context.breakdown = { ...current.context.breakdown!, apiUsage: staleUsage }
+  const { clock } = engine(on, current)
+  let release = () => {}
+  on('session.compact', async () => {
+    await new Promise<void>(r => (release = r))
+    // Even without tokensAfter, the compacted messages give the new size
+    return { messages: [{ role: 'user' as const, text: 'Summary of the session', toolUses: [] }], tokensBefore: 185_100 }
+  })
+
+  await $.session.start({ ...START, surface: 'desktop' })
+  const band = await strip($, 'desktop')
+  await clock.settle()
+  let drawn = JSON.stringify(await band.drawn())
+  expect(drawn).toContain('Filling up')
+  expect(drawn).toContain('46%')
+  expect(drawn).toContain('183.0k left of 367k')
+
+  // While /compact from the chat runs, the strip shows Compacting…
+  const compacting = $.session.compact({ trigger: 'manual', messages: transcript })
+  await clock.settle()
+  expect(JSON.stringify(await band.drawn())).toContain('Compacting')
+
+  release()
+  await compacting
+  await clock.settle()
+  drawn = JSON.stringify(await band.drawn())
+  expect(drawn).not.toContain('Compacting')
+  expect(drawn).toContain('Healthy')
+  expect(drawn).not.toContain('46%')
+  expect(drawn).not.toContain('183.0k left')
+
+  // 500ms later remeasure runs while the engine still reports stale pre-compact tokens and apiUsage
+  await clock.advance(600)
+  drawn = JSON.stringify(await band.drawn())
+  expect(drawn).toContain('Healthy')
+  expect(drawn).not.toContain('46%')
+
+  // A stale session.measure carrying the pre-compact fill does not overwrite it either
+  await $.session.measure({ context: { tokens: 184_000, window: 1_000_000, percent: 18 }, rateLimits: [], changed: ['context'] })
+  await clock.settle()
+  drawn = JSON.stringify(await band.drawn())
+  expect(drawn).toContain('Healthy')
+  expect(drawn).not.toContain('46%')
+
+  // Once the user sends a new message and a response returns, the real fill takes over
+  await $.turn.start({ text: 'continue', turnId: 'post-compact' })
+  current.context = compactWindow(60_000).context
+  await step($, 0)
+  await clock.settle()
+  drawn = JSON.stringify(await band.drawn())
+  expect(drawn).toContain('15%')
+  expect(drawn).toContain('307.0k left of 367k')
+})
+
+test('on the desktop classic.PostCompact and SessionStart(compact) refresh the strip even without session.compact', async ($, on) => {
+  const current = compactWindow(184_000)
+  const staleUsage = { input_tokens: 184_000, output_tokens: 500, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+  current.context.breakdown = { ...current.context.breakdown!, apiUsage: staleUsage }
+  const { clock } = engine(on, current)
+  on('classic.PostCompact', () => ({}))
+  on('classic.SessionStart', () => ({}))
+
+  await $.session.start({ ...START, surface: 'desktop' })
+  const band = await strip($, 'desktop')
+  await clock.settle()
+  expect(JSON.stringify(await band.drawn())).toContain('46%')
+
+  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'Short summary of the work so far.' })
+  await $.classic.SessionStart({ source: 'compact' })
+  await clock.advance(600)
+
+  const drawn = JSON.stringify(await band.drawn())
+  expect(drawn).toContain('Healthy')
+  expect(drawn).not.toContain('46%')
+  expect(drawn).not.toContain('183.0k left')
+})
+
+test('a model switch refreshes the window and clears the previous model cache countdown', async ($, on) => {
+  const current: SessionUsage = { ...usage, context: { ...usage.context } }
+  const { clock } = engine(on, current)
+  on('classic.PostModelSwitch', () => ({}))
+  await $.session.start(START)
+  await $.command.run(run('on'))
+  await $.turn.complete(turn)
+  const pane = await mount($)
+  expect(JSON.stringify(await pane.drawn())).toContain('cache 5m')
+
+  // Switch to a 400k auto-compact window model
+  current.context = compactWindow(84_000).context
+  await $.classic.PostModelSwitch({
+    from_model: 'claude-sonnet-4-6',
+    to_model: 'claude-opus-4-6',
+    requested_model: 'opus',
+    source: 'command',
+    context_tokens: 84_000,
+    prompt_cache_warm: false,
+    cache_ttl: '5m',
+    estimated_cache_write_usd: 0,
+    pricing: 'default',
+  })
+  await clock.settle()
+  const drawn = JSON.stringify(await pane.drawn())
+  expect(drawn).toContain('400.0k window')
+  expect(drawn).not.toContain('cache 5m')
+})
+
+test('a config change or rewind interrupt refreshes the strip right away', async ($, on) => {
+  const current = compactWindow(240_000)
+  const { clock } = engine(on, current)
+  on('classic.ConfigChange', () => ({}))
+  on('classic.Interrupt', () => ({}))
+
+  await $.session.start({ ...START, surface: 'desktop' })
+  const band = await strip($, 'desktop')
+  await clock.settle()
+  expect(JSON.stringify(await band.drawn())).toContain('60%')
+
+  // Rewind drops the transcript to a smaller size
+  current.context = compactWindow(80_000).context
+  await $.classic.Interrupt({ source: 'user', reason: 'rewind' })
+  await clock.settle()
+  expect(JSON.stringify(await band.drawn())).toContain('20%')
+
+  // Config change updates the window / threshold immediately
+  current.context = usage.context
+  await $.classic.ConfigChange({ source: 'user_settings' })
+  await clock.settle()
+  expect(JSON.stringify(await band.drawn())).toContain('42%')
+})
+
+test('closing the pane tab without ui.close switches the strip button back to Details', async ($, on) => {
+  const { panes, clock } = engine(on)
+  await $.session.start({ ...START, surface: 'desktop' })
+  const band = await strip($, 'desktop')
+  await clock.settle()
+
+  await band.press({ key: 'details' })
+  await clock.settle()
+  expect(JSON.stringify(await band.drawn())).toContain('"label":"Hide details"')
+
+  // The host hides the tab without firing ui.close
+  panes[0]!.isShown = false
+  await $.session.measure({ context: { tokens: 85_000, window: 200_000, percent: 43 }, rateLimits: [], changed: ['context'] })
+  await clock.settle()
+  expect(JSON.stringify(await band.drawn())).toContain('"label":"Details"')
+})
+
+test('compaction clears the pre-compact cache timer so onTick does not warn of an expired cache', async ($, on) => {
+  const current = compactWindow(184_000)
+  const { clock, toasts } = engine(on, current)
+  on('session.compact', () => ({ messages: [{ role: 'user' as const, text: 'Summary', toolUses: [] }], tokensBefore: 184_000, tokensAfter: 40_000 }))
+  await $.session.start({ ...START, surface: 'desktop' })
+  await $.turn.complete(turn)
+  await $.session.compact({ trigger: 'manual', messages: transcript })
+  await clock.advance(10 * 60_000)
+  expect(toasts.filter(t => t.includes('Prompt cache expired'))).toEqual([])
+})
+
+test('a failed initial usage read retries after two seconds instead of waiting for the 30s tick', async ($, on) => {
+  let calls = 0
+  const { clock } = engine(on, usage, () => transcript, () => {
+    calls++
+    if (calls <= 2) throw new Error('session binding')
+    return usage
+  })
+  await $.session.start({ ...START, surface: 'desktop' })
+  const band = await strip($, 'desktop')
+  await clock.settle()
+  expect(JSON.stringify(await band.drawn())).toContain('Measuring context')
+
+  await clock.advance(2_100)
+  expect(JSON.stringify(await band.drawn())).toContain('Filling up')
+})
+
+test('nested PostCompact and SessionStart inside session.compact do not double-count compactions', async ($, on) => {
+  const current = compactWindow(184_000)
+  const { clock, toasts } = engine(on, current)
+  on('classic.PostCompact', () => ({}))
+  on('classic.SessionStart', () => ({}))
+  on('session.compact', async () => {
+    // Classic hooks fire while session.compact is still awaiting next()
+    await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'Short summary' })
+    await $.classic.SessionStart({ source: 'compact' })
+    return { messages: [{ role: 'user' as const, text: 'Summary', toolUses: [] }], tokensBefore: 184_000, tokensAfter: 40_000 }
+  })
+
+  await $.session.start({ ...START, surface: 'desktop' })
+  await clock.settle()
+  await $.session.compact({ trigger: 'manual', messages: transcript })
+  await clock.settle()
+
+  const stats = await $.command.run(run('stats'))
+  expect(stats.text).toContain('compactions 1')
+})
+
+test('SessionStart(compact) before PostCompact still counts the compaction once', async ($, on) => {
+  const current = compactWindow(184_000)
+  const { clock } = engine(on, current)
+  on('classic.PostCompact', () => ({}))
+  on('classic.SessionStart', () => ({}))
+
+  await $.session.start({ ...START, surface: 'desktop' })
+  await clock.settle()
+  await $.classic.SessionStart({ source: 'compact' })
+  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'Short summary' })
+  await clock.settle()
+
+  const stats = await $.command.run(run('stats'))
+  expect(stats.text).toContain('compactions 1')
+})
+
+test('refresh after compaction or model switch does not resurrect a stale promptCache countdown', async ($, on) => {
+  const current = {
+    ...compactWindow(184_000),
+    promptCache: { isWarm: true, expiresAt: 1_000_000 + 10 * 60_000, ttl: '1h' as const },
+  } as SessionUsage
+  const { clock } = engine(on, current)
+  on('session.compact', () => ({ messages: [{ role: 'user' as const, text: 'Summary', toolUses: [] }], tokensBefore: 184_000, tokensAfter: 40_000 }))
+  on('classic.PostModelSwitch', () => ({}))
+
+  await $.session.start(START)
+  await $.command.run(run('on'))
+  await $.turn.complete(turn)
+  await $.session.measure({ context: current.context, rateLimits: [], changed: ['promptCache'], promptCache: current.promptCache } as never)
+  const pane = await mount($)
+  expect(JSON.stringify(await pane.drawn())).toContain('cache 10m')
+
+  // Compaction clears the countdown; 500ms later refresh still sees stale usage.promptCache
+  await $.session.compact({ trigger: 'manual', messages: transcript })
+  await clock.advance(600)
+  expect(JSON.stringify(await pane.drawn())).not.toContain('cache 10m')
+
+  // Next response restores a fresh countdown
+  current.promptCache = { isWarm: true, expiresAt: 1_000_600 + 5 * 60_000, ttl: '5m' }
+  current.context = compactWindow(60_000).context
+  await step($, 0)
+  await clock.settle()
+  expect(JSON.stringify(await pane.drawn())).toContain('cache 5m')
+
+  // Model switch also keeps stale promptCache out after refresh
+  await $.classic.PostModelSwitch({
+    from_model: 'claude-sonnet-4-6',
+    to_model: 'claude-opus-4-6',
+    requested_model: 'opus',
+    source: 'command',
+    context_tokens: 60_000,
+    prompt_cache_warm: false,
+    cache_ttl: '5m',
+    estimated_cache_write_usd: 0,
+    pricing: 'default',
+  })
+  await clock.settle()
+  expect(JSON.stringify(await pane.drawn())).not.toContain('cache 5m')
+})
+
+test('a stale session.measure after compaction does not fire a false quality-limit toast', async ($, on) => {
+  const current: SessionUsage = { ...big, context: { ...big.context, tokens: 450_000, percent: 45 } }
+  const { clock, toasts } = engine(on, current)
+  on('session.compact', () => ({ messages: [{ role: 'user' as const, text: 'Summary', toolUses: [] }], tokensBefore: 450_000, tokensAfter: 40_000 }))
+
+  await $.session.start({ ...START, surface: 'desktop' })
+  await $.session.measure({ context: { ...current.context, breakdown: undefined }, rateLimits: big.rateLimits, cost: big.cost, changed: ['context'] })
+  expect(toasts.filter(t => t.includes('Context passed 400.0k')).length).toBe(1)
+
+  await $.session.compact({ trigger: 'manual', messages: transcript })
+  await clock.settle()
+
+  // Stale pre-compact measure arrives (both while idle and after starting a turn)
+  await $.session.measure({ context: { ...current.context, tokens: 450_000, breakdown: undefined }, rateLimits: big.rateLimits, cost: big.cost, changed: ['context'] })
+  await $.turn.start({ text: 'next', turnId: 'after-compact' })
+  await $.session.measure({ context: { ...current.context, tokens: 450_000, breakdown: undefined }, rateLimits: big.rateLimits, cost: big.cost, changed: ['context'] })
+  expect(toasts.filter(t => t.includes('Context passed 400.0k')).length).toBe(1)
+})
+
+test('isStaleBreakdown rejects non-null apiUsage after compaction but accepts a dropped apiUsage breakdown after rewind', () => {
+  const rewound = compactWindow(80_000).context.breakdown!
+  const withApiUsage = {
+    ...rewound,
+    apiUsage: { input_tokens: 80_000, output_tokens: 200, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+  }
+  // Compaction: non-null apiUsage is still stale until the first reply of the new window
+  expect(isStaleBreakdown(withApiUsage, { kind: 'compact', before: 240_000, after: 40_000 })).toBe(true)
+  expect(isStaleBreakdown(rewound, { kind: 'compact', before: 240_000, after: 40_000 })).toBe(false)
+  // Rewind: non-null apiUsage from an earlier turn is valid once totalTokens dropped
+  expect(isStaleBreakdown(withApiUsage, { kind: 'rewind', before: 240_000, after: 80_000 })).toBe(false)
+  // Rewind: still stale if totalTokens has not dropped yet
+  const preRewind = { ...compactWindow(240_000).context.breakdown!, apiUsage: withApiUsage.apiUsage }
+  expect(isStaleBreakdown(preRewind, { kind: 'rewind', before: 240_000, after: 80_000 })).toBe(true)
+})
+
+test('meterSource escapes XML characters in category names and renders a fill when rows are empty', () => {
+  const base = {
+    at: 0,
+    detail: 'summary' as const,
+    tokens: 50_000,
+    window: 200_000,
+    percent: 25,
+    rows: [{ name: 'Rules & <Custom>', tokens: 50_000, color: 'claude', kind: 'used' as const }],
+    memory: [],
+    mcp: [],
+    skills: [],
+    model: 'claude',
+    grid: [],
+    legend: [],
+    counted: 50_000,
+    measuredAgainst: 200_000,
+    limits: [],
+  }
+  const escaped = meterSource({ snap: base, delta: 0, budget: 167_000, W: 240, BH: 20, H: 40 })
+  expect(escaped).toContain('Rules &amp; &lt;Custom&gt;')
+  expect(escaped).not.toContain('Rules & <Custom>')
+
+  const noRows = meterSource({ snap: { ...base, rows: [] }, delta: 0, budget: 167_000, W: 240, BH: 20, H: 40 })
+  expect(noRows).toContain('Conversation')
+  expect(noRows).toContain('#3fa877')
 })

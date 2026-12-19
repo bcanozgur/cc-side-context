@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.12.2 · 2026-12-19
+
+- **Desktop `/compact` refreshes the strip and pane right away.** After `/compact` (or auto-compact) in the desktop app, the meter, `Messages`/`Free space` rows and grid legend update immediately and stay protected against stale pre-compact `usage.context.tokens`, `breakdown`, `session.measure` and `promptCache` readings until the first reply of the new window arrives. Also handles `classic.PostCompact` and `classic.SessionStart` (`source: 'compact'`) without double-counting compactions regardless of hook order, and shows `Compacting…` while chat-initiated `/compact` runs.
+- **Model switches, settings edits, and `/rewind` refresh immediately.** `classic.PostModelSwitch` clears the previous model's cache countdown and remeasures the new window; `classic.ConfigChange` re-reads cache TTL settings and refreshes; `session.load` and `classic.Interrupt` (`reason: 'rewind'`) update the meter on rewind.
+- **Interrupted or failed turns no longer leave the meter frozen.** `classic.Interrupt` and `classic.StopFailure` clear the running-turn state.
+- **Strip button stays in sync when a pane tab is closed without `ui.close`.** The strip checks whether the pane is actually shown, returning to **Details** if the host hid the tab.
+- **No false cold-cache or quality-limit toasts after compaction.** Clearing the pre-compact cache state prevents `onTick` from firing a stale `"Prompt cache expired"` toast, and stale pre-compact `session.measure` events no longer trigger the quality-limit toast.
+- **Faster recovery on initial read failure.** If the very first usage read fails while a desktop session is still binding, the plugin retries both usage and transcript scans after 2 seconds instead of waiting for the 30-second tick.
+- **Web meter polish & performance.** `steadyMeter` now skips regenerating the lens SVG while holding during a turn, escapes XML characters in category names, and draws a fallback fill when `tokens > 0` before breakdown rows arrive.
+
 ## 0.12.1 · 2026-12-06
 
 - **A compacted conversation counts its setup.** After a compaction, and in a compacted conversation forked or resumed, the meter read the conversation alone (20.6k, 2%) until the first reply reported the whole context (131k, 33%): the setup every request carries (108k here) arrived at once, and the turn's growth showed +110k. A compaction's `tokensAfter` and a resumed transcript's last figure are the conversation's alone where they fall below the setup; the setup is now put back, in the meter, the `Compacted … → …` toast and the turn's growth.
