@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.15.0 · 2026-12-20
+
+**New**
+
+- **Collapsible `Subagent runs` tray above `Plan` usage.** Adds a persistent, collapsible **`Subagent runs`** section on both terminal (`pane.tsx`) and desktop (`pane-web.tsx`) placed directly above `Plan` usage (default `'auto'`: collapsed when idle, auto-opens while subagents run, retains finished subagents across turns up to 50 records, manual **Show**/**Hide** / `t` toggle, and auto-reopens when a new subagent spawns). Shows each subagent's fill against its own context window (Plan-style mini-bars aligned with `usageColor`, fork `+delta` tracking, `agent.report` return-to-main footprint, clean `active`/`done`/`failed` summary counts, deterministic sort/3-row active cap with overflow peak %, and external-pane teammate `no metrics` handling).
+- **Subagent context in native lists, spinners & terminal strip.** Prepends idempotent `[pct% · tokens/window]` tags to `AgentRow` labels (Desktop `Background tasks` and terminal agent list; leaves `body`, `isHidden`, and 0-token/external-pane rows untouched), appends a context suffix to tracked subagent `Spinner` rows (leaves Main's spinner untouched), and keeps Terminal's docked `AbovePrompt` strip visible when viewing a subagent transcript (`e.props.view.agentId`).
+- **Interactive Agent Focus View & two-way view sync.** Clicking **Inspect** (or pressing `a`) opens **Agent Focus View** synced with `e.props.view.agentId` / `$.ui.view`, re-scopes the `AbovePrompt` strip (adding a warning pill on Main only when an agent hits `>=80%` or fails), lazily scans per-agent **`Biggest outputs`** with an isolated LRU `EaterIndex`, enables project-wide `x` Guard inside subagent focus, adds active-only `u` **Wrap up** via `$.session.send` (blocked on completed/failed/killed agents), provides `b` **Back to Main**, hides Main-only `c`/`w`/`r`/`s` controls while focused on a subagent, and renames the Setup `Custom agents` row to **`Agent defs`** to avoid collision.
+
+**Polish**
+
+- **Cleaner Desktop & Terminal foot-tray layout.** Simplified Desktop `Subagent runs` header (removed stray chevron and square swatch), unified mini-bar and `<50%` percentage colors with `Plan`, moved **Inspect** to line 2 right for clean `row()` alignment, and removed extra `marginTop` above terminal `controls` so `Subagent runs` and `Other scopes` sit flush above the toolbar rule.
+
+**Fixes**
+
+- **Subagent `turn.start` isolation.** Guarded Main-only `turn.start` logic (`cancelCacheAlarm`, `seq.isRunning = true`, `delta: 0`) behind `!e.agentId` so spawning a subagent no longer freezes Main's `steadyMeter` or resets Main's turn delta.
+- **Per-agent guard retry & spill tracking.** Scoped `guards.ts` `denied` retry keys by `agentId` so parallel subagents keep independent 1-shot retries, and tagged `spill.ts` `SpillRecord` entries with `agentId` (`spillsForAgent`).
+- **Compaction tracking reliability.** Improved Desktop `/compact` (`command.run`), `session.append` (`compact_boundary` / compaction), `turn.step` (`stopReason: 'compaction'`), and unhooked compaction fallback handling so the pane, strip, and runway update cleanly and count each compaction once.
+
 ## 0.14.0 · 2026-12-19
 
 **New**

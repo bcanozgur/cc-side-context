@@ -121,6 +121,13 @@ export type Live = {
     compactSeen?: boolean
     postSeen?: boolean
     startSeen?: boolean
+    cmdSeen?: boolean
+    appendSeen?: boolean
+    boundarySeen?: boolean
+    stepSeen?: boolean
+    metricBumped?: boolean
+    retries?: number
+    at?: number
   }
   // Set after a compaction, rewind, or model switch until the next response
   // arrives: keeps refresh() from restoring the previous window's promptCache.
@@ -135,6 +142,50 @@ export type Picker = { state: 'closed' } | { state: 'loading' } | { state: 'open
 
 // Pending inline confirmation shown inside the pane after saving a handoff note
 export type HandoffConfirm = { path: string; resume: string; isTemp: boolean }
+
+export type AgentPhase = 'pending' | 'running' | 'waiting' | 'idle' | 'completed' | 'failed' | 'killed'
+
+// Whether the Subagent runs foot tray is auto-controlled (open while active,
+// collapsed when idle) or manually pinned open/closed by the user.
+export type SubagentsFold = 'auto' | 'open' | 'closed'
+
+// A subagent or teammate tracked across spawn, turn steps, agent.list(), and agent.report
+export type Subagent = {
+  id: string
+  origin: 'list' | 'spawn' | 'unlisted'
+  name: string
+  description: string
+  type: string
+  kind: 'local_agent' | 'in_process_teammate'
+  phase: AgentPhase
+  taskStatus?: 'pending' | 'running' | 'completed' | 'failed' | 'killed' | 'paused'
+  parentId?: string
+  label: string
+  model?: string
+  effort?: string | number
+  cwd?: string
+  isFork?: boolean
+  baseTokens?: number
+  tokens: number
+  window?: number
+  samples: number[]
+  stepDelta: number
+  startedAt: number
+  lastAt?: number
+  endedAt?: number
+  cacheEnd?: number | null
+  cost?: number
+  turns: number
+  steps: number
+  compactions: number
+  reportTokens?: number
+  reportTo?: string
+  hasRow?: boolean
+  wrappedUp?: boolean
+  eaters?: Eater[]
+  eatersAt?: number
+  eatersDenied?: boolean
+}
 
 declare module 'claude-code' {
   interface PluginState {
@@ -156,6 +207,16 @@ declare module 'claude-code' {
       paneOpen: boolean
       // Cumulative estimated tokens saved (spilled outputs + avoided cache rewrites)
       savedTokens: number
+      // Retained subagent and teammate context records
+      agents: Subagent[]
+      // Plugin-selected subagent for inspection (cleared when host view switches)
+      selectedAgentId: string | null
+      // Which unguarded eater row the Agent Focus View targets with ▸
+      agentGuardTargetIdx: number
+      // Whether the Agent Focus View shows expanded details
+      agentExpanded: boolean
+      // Fold state for the Subagent runs foot tray ('auto' = open only while active)
+      subagentsFold: SubagentsFold
     }
   }
 }

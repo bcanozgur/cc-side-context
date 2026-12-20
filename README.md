@@ -2,7 +2,7 @@
 
 **See what is eating your Claude Code context, and fix it in one key.**
 
-[![Claude Code mod](https://img.shields.io/badge/Claude_Code-mod-d97757)](https://code.claude.com/docs/en/plugins/mods/overview) [![Version](https://img.shields.io/badge/version-0.14.0-2c84db)](CHANGELOG.md) [![License: MIT](https://img.shields.io/badge/license-MIT-3fa877)](LICENSE)
+[![Claude Code mod](https://img.shields.io/badge/Claude_Code-mod-d97757)](https://code.claude.com/docs/en/plugins/mods/overview) [![Version](https://img.shields.io/badge/version-0.15.0-2c84db)](CHANGELOG.md) [![License: MIT](https://img.shields.io/badge/license-MIT-3fa877)](LICENSE)
 
 A [Claude Code](https://claude.com/claude-code) mod with two parts. A live side pane shows which tool outputs fill your context window, when your prompt cache goes cold, and when a long conversation has started to lose track. A one-row strip above the prompt shows the same at a glance. When it is time to act, one key does it: compact while keeping your decisions, hand off to a fresh session, or guard the file that keeps eating your context.
 
@@ -10,6 +10,7 @@ A [Claude Code](https://claude.com/claude-code) mod with two parts. A live side 
 
 - **See which outputs fill the window.** `/context` says "Conversation 320k". The pane says `Read package-lock.json ×3  ~60k  19%`. A **Context growth** sparkline tracks `+X/turn` (and projects `~N turns to limit` within 25 turns of the limit), heavy tool results (5k+ tokens) get a quiet inline badge with a clickable **Guard** button, and fresh sessions with a large setup show a Turn-0 setup audit.
 - **Stop first-hit blowouts automatically.** Oversized `Bash` (including Claude Code persisted outputs), `Grep`, `WebFetch`, and `mcp__*` outputs (`20k+` tokens by default) spill to disk (redacted in 64k line-bounded chunks, `0600`, gitignored, auto-pruned) and return a deterministic head + matched errors/warnings + tail preview with a clickable **Allow full next** escape hatch. `Read`, `Edit`, and `Write` are never intercepted.
+- **Track subagent contexts live.** A collapsible **`Subagent runs`** tray above `Plan` usage stays closed when idle, auto-opens while subagents run, and retains finished runs across turns — showing each agent's fill against its own context window, fork `+delta`, and return-to-main footprint. Live `[pct% · tokens/window]` prefixes also appear in native `AgentRow` lists (`Background tasks` / terminal agent list) and active subagent spinners. Click **Inspect** (or press `a`) to open **Agent Focus View** with per-agent **Biggest outputs**, project-wide `x` Guard, and active-only `u` **Wrap up**.
 - **Act on it in one key.** `c` compacts with a keep-list, `w` writes a git-aware (and branch-scoped) handoff note with inline one-click fresh session rotation, `x` stops the same output from coming back (`]` cycles which row it targets).
 - **Know when it costs you.** A prompt-cache countdown with an optional pre-expiry OS alert (3 minutes before a 1h cache expires at 25k+ tokens; opt-in 90s for 5m API keys; falls back to an in-app toast when OS notifications are unavailable), plan quota reset countdowns, and a quality limit that warns at 400k on a 1M window, long before auto-compact. The meter spans the window Claude Code actually compacts on: 400k where auto-compact runs on 400k, 1M where it runs on 1M.
 
@@ -46,21 +47,22 @@ Then restart Claude Code.
 
 The pane docks beside the transcript, and the strip sits above the prompt.
 
-<img src="docs/terminal.png" alt="cc-side-context in iTerm: the pane docked beside the transcript and the strip above the prompt" width="900">
+<img src="docs/terminal.png" alt="cc-side-context in iTerm: the pane docked beside the transcript with live subagent runs and agent-row context tags" width="900">
 
 ### In the desktop app
 
 The strip sits above the prompt, and **Details** opens the pane beside the chat.
 
-<img src="docs/desktop.png" alt="cc-side-context in the Claude desktop app: the strip above the prompt and the pane beside the chat" width="720">
+<img src="docs/desktop.png" alt="cc-side-context in the Claude desktop app: the strip above the prompt and the pane with live subagent runs beside the chat" width="900">
 
 ### The pane, section by section
 
 | Section | What it tells you |
 | --- | --- |
 | **Summary** | A verdict (Healthy, Filling up, Time to compact) and how much of the limit is used. Below that: a meter of the whole window with the limit marked on it and the autocompact buffer at its end, the room left, a **Context growth** sparkline showing `+X/turn` (and `~N turns to limit` within 25 turns of the limit), and this session's figures: tokens used, the cache countdown, cost, and cumulative estimated savings when non-zero. When something needs doing, the next step with its button. |
-| **In context** | The conversation first, since it is the part that grows. Then what was loaded at the start, under one **Setup** sum: system prompt, tools, MCP, memory files, skills. Each row shows its size and share. Last, apart, the **Buffer** Claude Code keeps free for auto-compact, which is not in context. Updates after every response, and while a turn runs. Estimated-heavy rows are marked with amber `~` (with an inline note on desktop) and confirmed in red / `*` after **Exact count**, each with a one-line fix. |
+| **In context** | The conversation first, since it is the part that grows. Then what was loaded at the start, under one **Setup** sum: system prompt, tools, MCP, memory files, skills, and agent definitions (**Agent defs**). Each row shows its size and share. Last, apart, the **Buffer** Claude Code keeps free for auto-compact, which is not in context. Updates after every response, and while a turn runs. Estimated-heavy rows are marked with amber `~` (with an inline note on desktop) and confirmed in red / `*` after **Exact count**, each with a one-line fix. |
 | **Biggest outputs** | The tool results still in your conversation, biggest first, each with its share. Repeated reads of the same target merge into one row. A shell command is labeled by what it did (`grep hooks/register.tsx`), without the `cd … &&` in front. `▸` marks the row `x` would guard, and `✓` marks one already guarded. |
+| **Subagent runs** | Collapsible tray above **Plan** (closed by default when idle, auto-opens while active, retains finished runs across turns; toggle with **Show**/**Hide** or `t`). Shows each subagent's fill against its own context window, mini-bar, fork `+delta`, and return-to-main token footprint. **Inspect** (or `a`) opens **Agent Focus View** with per-agent **Biggest outputs**, project-wide `x` Guard, and active-only `u` **Wrap up**. |
 | **Plan** | Your 5-hour and 7-day usage as bars at the foot of the pane with time-to-reset countdowns (`· 22m`, `· 2d`): blue, orange from 50%, red from 80%. Shown on a subscription, once the first response of the session reports them. |
 | **Show all** | `e` adds the largest memory files, MCP tools and skills, each list drawn from its part of **In context**. |
 | **Grid** | `s` (terminal) switches to the same grid and category list `/context` draws. |
@@ -79,7 +81,7 @@ When a session has **25k+ tokens** cached and goes idle, `cacheNotify` (on by de
 
 ### The strip
 
-A single row above the prompt. It shows the verdict, the share of the window in use, the meter with the limit marked, and the room left — plus live pills for expiring/cold prompt cache, hot plan quota (`>=80%`) with reset countdown, and short runway (`<=8 turns`). **Details** opens or closes the pane, **Compact** appears there once the context nears the limit, and when the cache is cold a **Handoff** button appears right beside **Details** (the terminal also keeps the `w handoff` hint). In the terminal, the strip hides while the pane is docked, so it does not repeat what the pane already shows.
+A single row above the prompt. It shows the verdict, the share of the window in use, the meter with the limit marked, and the room left — plus live pills for expiring/cold prompt cache, hot plan quota (`>=80%`) with reset countdown, short runway (`<=8 turns`), and an active subagent hitting `>=80%` or failing. **Details** opens or closes the pane, **Compact** appears there once the context nears the limit, and when the cache is cold a **Handoff** button appears right beside **Details** (the terminal also keeps the `w handoff` hint). When viewing a subagent transcript (`view.agentId`), the strip re-scopes to that subagent (with **Wrap up** at `>=80%` and **← Main**) and stays visible in the terminal even while the docked pane is open; for the main conversation in the terminal, it hides while the pane is docked so it does not repeat what the pane already shows.
 
 ## What it does
 
@@ -90,6 +92,10 @@ A single row above the prompt. It shows the verdict, the share of the window in 
 | `x` | `/side-context guard [1-5]` | **Stop it happening again.** Guards the targeted eater (or row 1–5) for `Read`, `Bash`, `Grep`, `WebFetch`, and `mcp__*` calls in this project (shared across git worktrees via `mainRoot`). Next time Claude makes that unnarrowed call, it is sent back once with advice on how to make it smaller; asked again, it goes through. Local guards unused for 30 days are dropped. |
 | | `/side-context unguard <n\|name>` | Remove one local guard by list number or matching name (repo guards stay in `guards.json`). |
 | `]` | | **Cycle guard target** across guardable rows 1–5 in the pane. |
+| `a` | | **Cycle / focus Main and subagents** (or click **Inspect** on a subagent row) to enter **Agent Focus View** synced with `view.agentId`. |
+| `t` | | **Show / hide `Subagent runs`** collapsible tray above **Plan** (auto-opens when a subagent starts, stays closed by default when idle). |
+| `u` | | **Wrap up** the active subagent in **Agent Focus View** via `$.session.send` (blocked on completed/failed/killed agents so finished transcripts are never resumed). |
+| `b` | | **Back to Main** from **Agent Focus View**. |
 | | `/side-context guards` | List local and repo-shared guards (numbered). `guards clear` removes local guards (repo guards stay). |
 | | `/side-context guards export` | Write repo-safe guards to `.claude/side-context/guards.json` (repo-relative POSIX paths for `Read` and `Grep`; out-of-repo absolute paths are skipped so machine paths are never leaked). Committed repo guards never expire. |
 | | `/side-context unspill` | Allow the next oversized tool output to pass through in full (one-shot; alias: `/side-context spill allow-next`). |
@@ -111,6 +117,8 @@ A mod is code that runs with your permissions, so here is everything this one to
 | `Read`, `Bash`, `Grep`, `WebFetch`, and `mcp__*` calls (`tool.call`) | Acts only on guards you set with `x` (or `/side-context guard`) or committed in `.claude/side-context/guards.json`. An unnarrowed guarded call is sent back **once** with advice; asked again, it goes through. With no guards set, it does nothing. |
 | `Bash`, `Grep`, `WebFetch`, and `mcp__*` results (`tool.run`) | Spills non-error outputs at or above `spillThreshold` (`20000` est. tokens by default) to `.claude/side-context/spills/` (redacted in 64k line-bounded chunks, `0600`, gitignored, OS temp fallback) and replaces the result with a deterministic head + matched errors/warnings + tail preview. Also rescues hidden error/warning lines from engine-supplied `Bash` `persistedOutputPath` files up to 4 MB and strips the persisted fields so the preview reaches Claude. Skips `Bash` `isImage: true` results, preserves non-text `mcp__*` blocks, and **`Read`, `Edit`, and `Write` are never intercepted.** Set `spillThreshold: 0` to disable, or use **Allow full next** / `/side-context unspill` for a one-shot bypass. |
 | `ToolResult` & `PromptHint` | When `inlineBadges` is on, renders a quiet one-line token badge under collapsed tool results of 5k+ tokens (with a clickable **Guard** button bound to that exact call), a spilled-output badge with a clickable **Allow full next** button, a Turn-0 setup audit hint on heavy fresh sessions, cold-cache warnings, and concise compact/guard hints when the pane is closed. |
+| `AgentRow` & subagent `Spinner` | Prepends `[pct% · tokens/window]` context tags to subagent rows (`Background tasks` / terminal agent list) and appends a context suffix to tracked subagent spinners (`requestId` matching an active subagent with `tokens > 0`), without altering `body`, `isHidden`, or Main's spinner. |
+| Subagent wrap-up (`$.session.send`) | Only when you explicitly press `u` / **Wrap up** on an active subagent inside **Agent Focus View**. Blocked on completed, failed, or killed agents. |
 | Files | Writes to `.claude/side-context/`: `handoff.md`, `handoff.prev.md`, `handoffs/<branch>.md`, and `.gitignore` (`*` and `!guards.json`) when you ask for a handoff with `w`; `spills/<id>.txt` when an oversized tool output spills (auto-pruned after 24h or 50 MB on session start); optionally `guards.json` when you run `/side-context guards export` (out-of-repo absolute paths are skipped). If `.gitignore` cannot be created, handoffs and spills go to the OS temp directory. Applies best-effort `0600` permissions via `chmod` on POSIX systems. |
 | Git | Uses read-only `$.vcs` (`detect`, `status`, `diff`) to include branch, revision, diff summary, and changed files in handoff notes and smart compaction. Never modifies git state. |
 | Redaction | Calls `$.session.redact` (chunked at 64k chars on line boundaries for large spills) before writing handoff notes, spilled tool outputs, and `/side-context stats` as a best-effort pass. Custom, proprietary, or domain-specific secrets are **not** 100% guaranteed to be caught — review outputs and notes before sharing. |
@@ -183,6 +191,7 @@ In projects where you wrote handoff notes, you can also delete `.claude/side-con
 
 ```text
 hooks/register.tsx   thin lifecycle, tool, and UI hook wiring
+hooks/agents.ts      retained subagent store, view.agentId focus sync, lazy per-agent eaters, wrap-up
 hooks/analysis.ts    transcript analysis: outputs, sizes, command labels, guards, keep-list, handoff
 hooks/cache.ts       prompt-cache TTL resolution, expiry tracking, and pre-expiry OS alerts
 hooks/caps.ts        capability probing, best-effort redaction, and /side-context doctor report

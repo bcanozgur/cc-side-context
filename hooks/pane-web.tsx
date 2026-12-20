@@ -1,6 +1,6 @@
 import type { Color } from 'claude-code'
 
-import type { Item, Picker, Row, Snapshot } from '../types'
+import type { AgentPhase, Item, Picker, Row, Snapshot } from '../types'
 import { agoOf, eaterLabel, fitWidth, fmt, guardOf, isGuarded, limitName, tipOf } from './analysis'
 import {
   type PaneActions,
@@ -13,7 +13,19 @@ import {
   top,
   usageColor,
 } from './pane'
-import { type NextStep, bufferOf, derivePaneView, formatResetIn, formatRunwayText, isHeavy, sparklineSvg, sparklineText } from './viewmodel'
+import {
+  type NextStep,
+  agentSnapshotOf,
+  bufferOf,
+  deriveAgentFocusView,
+  derivePaneView,
+  formatResetIn,
+  formatRunwayText,
+  isHeavy,
+  isSubagentsTrayOpen,
+  sparklineSvg,
+  sparklineText,
+} from './viewmodel'
 
 // The pane as the desktop app, the editor and the phone draw it: HTML in a
 // proportional font, laid out by the page rather than in counted cells.
@@ -121,7 +133,8 @@ const escXml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').rep
 // conversation and the latest turn; and the whole the meter spans
 const partsOf = (snap: Snapshot, delta: number) => {
   const inUse = snap.rows.filter(r => r.kind === 'used')
-  const conversation = inUse.find(r => /^messages/i.test(r.name))
+  const ownWork = inUse.find(r => r.name === 'Own work')
+  const conversation = ownWork ?? inUse.find(r => /^messages/i.test(r.name))
   const setup = inUse.filter(r => r !== conversation).sort((a, b) => b.tokens - a.tokens)
   const total = inUse.reduce((sum, r) => sum + r.tokens, 0)
   // The rows are an estimate of the same whole: scaled to the measured total.
@@ -129,12 +142,15 @@ const partsOf = (snap: Snapshot, delta: number) => {
   // meter is not empty while the readout shows a non-zero share.
   const ratio = total > 0 ? snap.tokens / total : 0
   const turn = Math.max(0, Math.min(delta, (conversation?.tokens ?? 0) * ratio))
+  const rowColor = (r: Row) => (/^#[0-9a-f]{6}$/i.test(r.color) ? r.color : colorOf(r.name))
+  const convLabel = ownWork ? 'Own work' : 'Conversation'
+  const turnLabel = ownWork ? 'Latest step' : 'Latest turn'
   const parts =
     total > 0
       ? [
-          ...setup.map(r => ({ name: labelOf(r.name), tokens: r.tokens * ratio, color: colorOf(r.name) })),
-          ...(conversation ? [{ name: 'Conversation', tokens: conversation.tokens * ratio - turn, color: colorOf(conversation.name) }] : []),
-          ...(conversation && turn > 0 ? [{ name: 'Latest turn', tokens: turn, color: lighter(colorOf(conversation.name)) }] : []),
+          ...setup.map(r => ({ name: labelOf(r.name), tokens: r.tokens * ratio, color: rowColor(r) })),
+          ...(conversation ? [{ name: convLabel, tokens: conversation.tokens * ratio - turn, color: rowColor(conversation) }] : []),
+          ...(conversation && turn > 0 ? [{ name: turnLabel, tokens: turn, color: lighter(rowColor(conversation)) }] : []),
         ].filter(p => p.tokens > 0)
       : snap.tokens > 0
         ? [{ name: 'Conversation', tokens: snap.tokens, color: colorOf('Messages') }]
@@ -336,7 +352,7 @@ const spacerOf = (W: number, H: number) => `<svg xmlns="http://www.w3.org/2000/s
 // window, read as a number line; the mark says where the limit is.
 export const meterBox = (
   ui: Ui,
-  m: Parameters<typeof meterSource>[0] & { slot: 'pane' | 'strip'; isFull: boolean; alt: string; showTicks?: boolean; turn: { isRunning: boolean; now: number } },
+  m: Parameters<typeof meterSource>[0] & { slot: 'pane' | 'strip' | 'agent'; isFull: boolean; alt: string; showTicks?: boolean; turn: { isRunning: boolean; now: number } },
 ) => {
   const { Box, Text } = ui
   const Svg = 'Svg' in ui ? ui.Svg : undefined
@@ -591,6 +607,244 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
   // primary button; or nothing
   const next: NextStep | undefined = view.nextStep
 
+  const subagents = view.subagents
+  const focusedAgent = d.focusedAgentId ? (d.agents ?? []).find(a => a.id === d.focusedAgentId) : undefined
+
+  if (focusedAgent) {
+    const fv = deriveAgentFocusView(focusedAgent, d, 'web')
+    const agentSnap = agentSnapshotOf(focusedAgent, fv)
+    const agentWindow = focusedAgent.window && focusedAgent.window > 0 ? focusedAgent.window : Math.max(focusedAgent.tokens, 1)
+    const fvNext = fv.nextStep
+    const Svg = 'Svg' in ui ? ui.Svg : undefined
+
+    const agentAction = (key: 'wrapUp' | 'guard' | 'cycleGuard' | 'back', isPrimary = false) => {
+      const cfg = {
+        wrapUp: {
+          label: focusedAgent.wrappedUp ? 'Wrap up again' : 'Wrap up',
+          hotkey: 'u',
+          onPress: () => actions.wrapUpAgent?.(focusedAgent.id),
+        },
+        guard: { label: 'Guard', hotkey: 'x', onPress: () => actions.guardAgent?.() },
+        cycleGuard: { label: 'Next target', hotkey: ']', onPress: () => actions.cycleAgentGuard?.() },
+        back: { label: '← Main', hotkey: 'b', onPress: () => actions.backToMain?.() },
+      }[key]
+      return (
+        <Box key={`agent-a-${key}`} flexShrink={0}>
+          <Button key={key === 'back' && !isPrimary ? 'footer-back-main' : key} hotkey={key === 'back' ? undefined : cfg.hotkey} label={cfg.label} variant={isPrimary ? 'primary' : 'secondary'} onPress={cfg.onPress} />
+        </Box>
+      )
+    }
+
+    const agentMeta = [
+      `${fmt(focusedAgent.tokens)} used`,
+      ...(fv.forkDelta !== undefined ? [`fork +${fmt(fv.forkDelta)}`] : []),
+      ...(focusedAgent.stepDelta > 0 ? [`+${fmt(focusedAgent.stepDelta)} last step`] : []),
+      ...(fv.cacheLeft !== null ? [fv.isCold ? 'cache cold' : `cache ${Math.max(1, Math.ceil(fv.cacheLeft / 60_000))}m`] : []),
+      ...(focusedAgent.cost !== undefined && focusedAgent.cost >= 0.01 ? [`$${focusedAgent.cost.toFixed(2)}`] : []),
+      ...(d.agentSpills && d.agentSpills.count > 0 ? [`Firewall: ${d.agentSpills.count} spilled (~${fmt(d.agentSpills.savedTokens)} saved)`] : []),
+    ]
+
+    const siblings = (d.agents ?? []).filter(a => a.id !== focusedAgent.id).slice(0, 5)
+    const hasAgentOutputMarks = fv.eaten.some(t => {
+      const g = guardOf(t)
+      return (
+        (g !== undefined && fv.guardTarget !== undefined && g.tool === fv.guardTarget.tool && g.key === fv.guardTarget.key) ||
+        (g !== undefined && isGuarded(d.guards, g))
+      )
+    })
+
+    const agentFooterKeys: ('wrapUp' | 'guard' | 'cycleGuard' | 'back')[] = (
+      [
+        ...(fv.canWrapUp ? (['wrapUp'] as const) : []),
+        ...(fv.canGuard ? (['guard'] as const) : []),
+        ...(fv.unguardedCount >= 2 && actions.cycleAgentGuard ? (['cycleGuard'] as const) : []),
+        'back',
+      ] as ('wrapUp' | 'guard' | 'cycleGuard' | 'back')[]
+    ).filter(k => k !== fvNext?.press)
+
+    return (
+      <Box flexDirection="column" width="100%" minHeight={d.bodyRows ?? '100%'}>
+        <Box key="agent-topbar" width="100%" justifyContent="space-between" alignItems="center" paddingX={1} marginBottom={0.5} flexShrink={0}>
+          <Button key="back-main" hotkey="b" label="← Main" variant="secondary" onPress={actions.backToMain ?? (() => undefined)} />
+          <Box flexShrink={1} paddingLeft={1} {...clip}>
+            <Text dimColor wrap="truncate-end">
+              {[focusedAgent.type, focusedAgent.model, focusedAgent.effort !== undefined ? `effort ${focusedAgent.effort}` : undefined]
+                .filter(Boolean)
+                .join(' · ')}
+            </Text>
+          </Box>
+        </Box>
+        <Box key="agent-summary" flexDirection="column" width="100%" borderStyle="round" borderColor="claude" paddingX={1} flexShrink={0}>
+          <Box width="100%" justifyContent="space-between">
+            <Box flexShrink={1} {...clip}>
+              <Text color={fv.status.color}>{'◆ '}</Text>
+              <Text bold wrap="truncate-end">
+                {`${focusedAgent.name}${focusedAgent.description ? ` · ${focusedAgent.description}` : ''}`}
+              </Text>
+            </Box>
+            <Box flexShrink={0} paddingLeft={1}>
+              <Text bold color={fv.pct !== null && fv.pct >= 80 ? 'error' : fv.pct !== null && fv.pct >= 50 ? 'warning' : undefined}>
+                {fv.pct !== null ? `${fv.pct}%` : fv.status.text}
+              </Text>
+              {fv.pct !== null && focusedAgent.window && <Text dimColor>{` of ${tickOf(focusedAgent.window)}`}</Text>}
+            </Box>
+          </Box>
+          {fv.noMetrics ? (
+            <Box width="100%" marginTop={0.5} {...clip}>
+              <Text dimColor>external pane · no metrics</Text>
+            </Box>
+          ) : (
+            focusedAgent.window &&
+            focusedAgent.window > 0 && (
+              <Box width="100%">
+                {meterBox(ui, {
+                  slot: 'agent',
+                  snap: agentSnap,
+                  delta: Math.max(0, focusedAgent.stepDelta),
+                  budget: focusedAgent.window,
+                  W: Math.max(160, d.columns * 9),
+                  BH: 20,
+                  H: 40,
+                  isFull: true,
+                  alt: `${fv.pct ?? 0}% of ${fmt(focusedAgent.window)} own window`,
+                  turn: { isRunning: focusedAgent.phase === 'running' || focusedAgent.phase === 'waiting', now: d.now },
+                })}
+              </Box>
+            )
+          )}
+          {!fv.noMetrics && fv.room !== null && focusedAgent.window && (
+            <Box width="100%" {...clip}>
+              <Text wrap="wrap">
+                <Text bold color={fv.room < 0 ? 'error' : undefined}>
+                  {fv.room >= 0 ? `${fmt(fv.room)} left` : `${fmt(-fv.room)} over`}
+                </Text>
+                <Text dimColor>{` in its own ${fmt(focusedAgent.window)} window`}</Text>
+              </Text>
+            </Box>
+          )}
+          {!fv.noMetrics && (
+            <Box width="100%" {...clip}>
+              <Text dimColor wrap="wrap">
+                {agentMeta.map((m, i) => (
+                  <Text color={m === 'cache cold' ? 'warning' : undefined}>{`${i > 0 ? ' · ' : ''}${m}`}</Text>
+                ))}
+              </Text>
+            </Box>
+          )}
+          {fv.samples.length >= 2 && (
+            <Box key="agent-runway" width="100%" alignItems="center" justifyContent="space-between" flexWrap="wrap" marginTop={0.5} columnGap={1} rowGap={0.25}>
+              <Box flexShrink={0} alignItems="center" columnGap={0.75}>
+                <Text dimColor>Last 80s</Text>
+                {Svg ? (
+                  <Svg
+                    source={sparklineSvg(fv.samples, Math.max(agentWindow, ...fv.samples, 1), agentWindow, 84, 20)}
+                    alt=""
+                    width={84}
+                    height={20}
+                  />
+                ) : (
+                  <Text color={fv.pct !== null && fv.pct >= 80 ? 'error' : fv.pct !== null && fv.pct >= 50 ? 'warning' : 'success'}>
+                    {sparklineText(fv.samples, Math.max(agentWindow, ...fv.samples, 1), 16)}
+                  </Text>
+                )}
+              </Box>
+              {fv.rateText !== '' && (
+                <Box flexShrink={1} {...clip}>
+                  <Text dimColor wrap="wrap">
+                    {fv.rateText}
+                  </Text>
+                </Box>
+              )}
+            </Box>
+          )}
+          {fvNext && (
+            <Box width="100%" justifyContent="space-between" alignItems="center" flexWrap="wrap" marginTop={1} rowGap={0.5} columnGap={1}>
+              <Box flexDirection="column" flexShrink={1} {...clip}>
+                <Text color={fvNext.color} wrap="wrap">
+                  {fvNext.text}
+                </Text>
+                {fvNext.detail !== undefined && (
+                  <Text dimColor wrap="wrap">
+                    {fvNext.detail}
+                  </Text>
+                )}
+              </Box>
+              {(fvNext.press === 'wrapUp' || fvNext.press === 'guard' || fvNext.press === 'back') && agentAction(fvNext.press, true)}
+            </Box>
+          )}
+        </Box>
+        {section(
+          'agent-eaters',
+          'Biggest outputs',
+          fv.eaten.length > 0 ? 'of this agent' : undefined,
+          <Box flexDirection="column" width="100%">
+            {focusedAgent.eatersDenied ? (
+              <Text dimColor>Transcript unavailable (external or finished)</Text>
+            ) : fv.eaten.length === 0 && fv.allEaters[0] ? (
+              <Text dimColor>{`Nothing large yet · the biggest is ~${fmt(fv.allEaters[0].tokens)}`}</Text>
+            ) : fv.eaten.length === 0 ? (
+              <Text dimColor>No large tool outputs yet</Text>
+            ) : (
+              fv.eaten.map((t, i) => {
+                const g = guardOf(t)
+                const isGuard = g !== undefined && isGuarded(d.guards, g)
+                const target = g !== undefined && fv.guardTarget !== undefined && g.tool === fv.guardTarget.tool && g.key === fv.guardTarget.key
+                const tool = eaterLabel({ tool: t.tool, target: '', count: 1 }).trim()
+                const label = eaterLabel(t)
+                return row({
+                  key: `agent-eater-${i}`,
+                  mark: target ? { glyph: '▸', color: 'claude' } : isGuard ? { glyph: '✓', color: 'success' } : undefined,
+                  hasSlot: hasAgentOutputMarks,
+                  label: tool,
+                  detail: `${label.slice(tool.length).trimStart()}${isGuard ? ' · guarded' : ''}`,
+                  value: `~${fmt(t.tokens)}`,
+                  share: focusedAgent.tokens > 0 ? shareOf(t.tokens, focusedAgent.tokens) : undefined,
+                  isQuiet: true,
+                  tip: target || isGuard ? undefined : tipOf(t.tool),
+                })
+              })
+            )}
+          </Box>,
+        )}
+        <Box key="agent-spacer" flexGrow={1} />
+        {section(
+          'other-scopes',
+          'Other scopes',
+          undefined,
+          <Box flexDirection="column" width="100%" rowGap={0.5}>
+            <Box key="scope-main-row" width="100%" justifyContent="space-between" alignItems="center">
+              <Box flexShrink={1} {...clip}>
+                <Text color={status.color}>{'● '}</Text>
+                <Text>Main</Text>
+                <Text dimColor>{` · ${fmt(snap.tokens)} · ${view.windowShare}% · ${view.status.text}`}</Text>
+              </Box>
+              <Button key="scope-main" label="Main" variant="secondary" onPress={actions.backToMain ?? (() => undefined)} />
+            </Box>
+            {siblings.map(s => {
+              const sPct = s.window && s.window > 0 ? Math.min(100, Math.round((s.tokens / s.window) * 100)) : null
+              return (
+                <Box key={`scope-row-${s.id}`} width="100%" justifyContent="space-between" alignItems="center">
+                  <Box flexShrink={1} {...clip}>
+                    <Text dimColor>{'○ '}</Text>
+                    <Text>{s.name}</Text>
+                    <Text dimColor>{` · ${fmt(s.tokens)}${sPct !== null ? ` · ${sPct}%` : ''}`}</Text>
+                  </Box>
+                  <Button key={`scope-${s.id}`} label="Inspect" variant="secondary" onPress={() => actions.inspectAgent?.(s.id)} />
+                </Box>
+              )
+            })}
+          </Box>,
+        )}
+        <Box flexDirection="column" width="100%" paddingX={1} marginTop={1} flexShrink={0}>
+          {hairline}
+          <Box width="100%" flexWrap="wrap" marginTop={1} rowGap={0.5} columnGap={1}>
+            {agentFooterKeys.map(k => agentAction(k))}
+          </Box>
+        </Box>
+      </Box>
+    )
+  }
+
   // Collapsed, each group shows its largest few; "Show all" at the foot opens
   // every group at once, and the finer lists with them
   const setupShown = d.expanded ? setup : setup.filter((r, i) => i < SETUP_ROWS || isLarge(r) || isEstimateLarge(r))
@@ -606,7 +860,13 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
     { key: 'mcp', title: 'Largest MCP tools', part: 'MCP tools', items: snap.mcp },
     { key: 'skills', title: 'Largest skills', part: 'Skills', items: snap.skills },
   ].filter(l => l.items.length > 0)
-  const canExpand = d.expanded || setupHidden.length > 0 || eatenHidden.length > 0 || lists.length > 0
+  const canExpand =
+    d.expanded ||
+    setupHidden.length > 0 ||
+    eatenHidden.length > 0 ||
+    lists.length > 0 ||
+    subagents.hiddenCount > 0 ||
+    subagents.completedItems.length > 0
 
   const ACTION = {
     compact: { label: d.compacting ? 'Compacting…' : 'Compact', hotkey: 'c', onPress: actions.compact },
@@ -616,6 +876,13 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
     exact: { label: 'Exact count', hotkey: 'r', onPress: actions.exact },
     resume: { label: picker.state === 'closed' ? 'Resume' : 'Close', hotkey: 'p', onPress: actions.resume },
     more: { label: d.expanded ? 'Show less' : 'Show all', hotkey: 'e', onPress: actions.toggleExpanded },
+    inspectHotAgent: {
+      label: 'Inspect',
+      hotkey: 'a',
+      onPress: () => {
+        if (subagents.hotAgent) actions.inspectAgent?.(subagents.hotAgent.id)
+      },
+    },
   } as const
   const action = (key: keyof typeof ACTION, isPrimary = false) => (
     <Box key={`a-${key}`} flexShrink={0}>
@@ -711,7 +978,7 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
               </Text>
             )}
           </Box>
-          {next.press && action(next.press, true)}
+          {next.press && next.press in ACTION && action(next.press as keyof typeof ACTION, true)}
         </Box>
       )}
     </Box>
@@ -919,6 +1186,177 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
     ] as (keyof typeof ACTION)[]
   ).filter(k => k !== next?.press)
 
+  const showSubagents = !subagents.isEmpty && d.placement !== 'widget'
+  const isTrayOpen = isSubagentsTrayOpen(d.subagentsFold, subagents.activeCount)
+  const agentBarHex = (pct: number | null, phase: AgentPhase) =>
+    phase === 'failed' || phase === 'killed' ? '#b53333' : pct !== null ? usageColor(pct) : '#2c84db'
+  const renderAgentRow = (a: (typeof subagents.items)[number], isLastChild: boolean) => {
+    const glyph =
+      a.phase === 'completed'
+        ? '✓'
+        : a.phase === 'failed' || a.phase === 'killed'
+          ? '✕'
+          : a.phase === 'pending' || a.phase === 'idle'
+            ? '◦'
+            : '•'
+    const glyphColor: Color =
+      a.phase === 'completed'
+        ? 'success'
+        : a.phase === 'failed' || a.phase === 'killed'
+          ? 'error'
+          : a.phase === 'pending' || a.phase === 'idle'
+            ? 'subtle'
+            : 'claude'
+    const barHex = agentBarHex(a.pct, a.phase)
+    const barPct = a.pct !== null && a.pct > 0 ? Math.max(3, Math.min(100, a.pct)) : 0
+    const cacheLeft = a.cacheEnd !== undefined && a.cacheEnd !== null ? a.cacheEnd - d.now : null
+    const metaParts = [
+      a.window ? `${fmt(a.tokens)}/${fmt(a.window)} own` : `${fmt(a.tokens)} used`,
+      ...(a.forkDelta !== undefined ? [`fork +${fmt(a.forkDelta)}`] : []),
+      ...(a.phase === 'completed' && a.reportTokens !== undefined && a.reportTokens > 0 ? [`→ +${fmt(a.reportTokens)} to main`] : []),
+      ...(cacheLeft !== null && cacheLeft > 0 && a.phase !== 'completed' ? [`cache ${Math.max(1, Math.ceil(cacheLeft / 60_000))}m`] : []),
+    ]
+    const showTip = a.label && a.label !== a.name ? a.label : undefined
+    return (
+      <Box key={`agent-${a.id}`} width="100%" marginTop={0.75}>
+        {a.depth === 1 && guide(`agent-${a.id}`, isLastChild)}
+        <Box flexDirection="column" width={0} flexGrow={1} {...clip}>
+          <Box width="100%" justifyContent="space-between" alignItems="center">
+            <Box flexShrink={1} alignItems="center" {...clip}>
+              <Box width={1.5} flexShrink={0}>
+                <Text color={glyphColor}>{glyph}</Text>
+              </Box>
+              <Box flexShrink={1} {...clip}>
+                <Text wrap="truncate-end">{a.name}</Text>
+              </Box>
+              <Box flexShrink={1000} {...clip}>
+                <Text dimColor wrap="truncate-end">{`\u00a0${a.type}${a.model ? ` · ${a.model}` : ''}`}</Text>
+              </Box>
+            </Box>
+            <Box flexShrink={0} paddingLeft={1} alignItems="center">
+              {!a.noMetrics && (
+                <Text dimColor>{fmt(a.tokens)}</Text>
+              )}
+              {a.pct !== null && (
+                <Box width={5} justifyContent="flex-end">
+                  <Text
+                    color={a.pct >= 80 ? 'error' : a.pct >= 50 ? 'warning' : undefined}
+                    bold={a.pct >= 80}
+                    dimColor={a.pct < 50}
+                  >
+                    {`${a.pct}%`}
+                  </Text>
+                </Box>
+              )}
+            </Box>
+          </Box>
+          <Box width="100%" paddingLeft={1.5} marginTop={0.25} justifyContent="space-between" alignItems="center" {...clip}>
+            <Box flexShrink={1} alignItems="center" {...clip}>
+              {a.noMetrics ? (
+                <Text dimColor wrap="truncate-end">external pane · no metrics</Text>
+              ) : (
+                <Box flexShrink={1} alignItems="center" {...clip}>
+                  {a.pct !== null && (
+                    <Box width={8} height={0.25} backgroundColor={`${barHex}29`} overflow="hidden" flexShrink={0} marginRight={1}>
+                      <Box width={0} flexGrow={barPct} height="100%" backgroundColor={barHex} />
+                      <Box width={0} flexGrow={100 - barPct} />
+                    </Box>
+                  )}
+                  <Box flexShrink={1} {...clip}>
+                    <Text dimColor wrap="truncate-end">{metaParts.join(' · ')}</Text>
+                  </Box>
+                </Box>
+              )}
+            </Box>
+            <Box flexShrink={0} paddingLeft={1}>
+              <Button key={`inspect-${a.id}`} label="Inspect" variant="secondary" onPress={() => actions.inspectAgent?.(a.id)} />
+            </Box>
+          </Box>
+          {showTip !== undefined && (
+            <Box display="none" hover={{ display: 'flex' }} width="100%" paddingLeft={1.5} {...clip}>
+              <Text dimColor wrap="wrap">{showTip}</Text>
+            </Box>
+          )}
+        </Box>
+      </Box>
+    )
+  }
+
+  const summaryParts: string[] = []
+  if (subagents.activeCount > 0) {
+    summaryParts.push(`${subagents.activeCount} active`)
+    if (subagents.completedCount > 0) summaryParts.push(`${subagents.completedCount} done`)
+    if (subagents.failedCount > 0) summaryParts.push(`${subagents.failedCount} failed`)
+  } else {
+    if (subagents.completedCount > 0) summaryParts.push(`${subagents.completedCount} done`)
+    if (subagents.failedCount > 0) summaryParts.push(`${subagents.failedCount} failed`)
+    if (subagents.returnedToMainTokens > 0) summaryParts.push(`→ +${fmt(subagents.returnedToMainTokens)} to main`)
+  }
+  const subagentsSummary = summaryParts.length > 0 ? `· ${summaryParts.join(' · ')}` : ''
+  const idleCompletedCap = d.expanded ? 8 : 5
+  const idleCompletedShown = subagents.completedItems.slice(0, idleCompletedCap)
+  const idleCompletedHidden = Math.max(0, subagents.completedItems.length - idleCompletedShown.length)
+
+  const subagentsSection = showSubagents && (
+    <Box key="subagents" flexDirection="column" width="100%" paddingX={1} marginTop={1} flexShrink={0}>
+      {hairline}
+      <Box width="100%" justifyContent="space-between" alignItems="center" marginTop={1}>
+        <Box flexShrink={1} alignItems="center" {...clip}>
+          <Box flexShrink={0}>
+            <Text bold>Subagent runs</Text>
+          </Box>
+          {subagentsSummary !== '' && (
+            <Box flexShrink={1} {...clip}>
+              <Text dimColor wrap="truncate-end">{` ${subagentsSummary}`}</Text>
+            </Box>
+          )}
+        </Box>
+        <Box flexShrink={0} alignItems="center" paddingLeft={1} columnGap={0.75}>
+          {isTrayOpen && <Text dimColor>separate windows</Text>}
+          <Button
+            key="toggle-subagents"
+            hotkey="t"
+            label={isTrayOpen ? 'Hide' : 'Show'}
+            variant="secondary"
+            onPress={() => actions.toggleSubagentsFold?.(isTrayOpen)}
+          />
+        </Box>
+      </Box>
+      {isTrayOpen && (
+        <Box flexDirection="column" width="100%">
+          {subagents.items.map((a, i) => {
+            const nextItem = subagents.items[i + 1]
+            const isLastChild = a.depth === 1 && (!nextItem || nextItem.depth !== 1)
+            return renderAgentRow(a, isLastChild)
+          })}
+          {subagents.hiddenCount > 0 && (
+            <Box key="subagents-more" width="100%" marginTop={0.5} {...clip}>
+              <Text dimColor wrap="truncate-end">
+                {`+${subagents.hiddenCount} more active${subagents.hiddenPeakPct !== null ? ` · peak ${subagents.hiddenPeakPct}% own` : ''}`}
+              </Text>
+            </Box>
+          )}
+          {subagents.activeCount > 0 && subagents.completedCount > 0 && (
+            <Box key="subagents-done" width="100%" marginTop={0.5} {...clip}>
+              <Text dimColor wrap="truncate-end">
+                {`✓ ${subagents.completedCount} done${subagents.returnedToMainTokens > 0 ? ` · → +${fmt(subagents.returnedToMainTokens)} to main` : ''}`}
+              </Text>
+            </Box>
+          )}
+          {subagents.activeCount > 0 && d.expanded && subagents.completedItems.map(a => renderAgentRow(a, true))}
+          {subagents.activeCount === 0 && idleCompletedShown.map(a => renderAgentRow(a, true))}
+          {subagents.activeCount === 0 && idleCompletedHidden > 0 && (
+            <Box key="subagents-done-more" width="100%" marginTop={0.5} {...clip}>
+              <Text dimColor wrap="truncate-end">
+                {`+${idleCompletedHidden} more finished`}
+              </Text>
+            </Box>
+          )}
+        </Box>
+      )}
+    </Box>
+  )
+
   // The plan's limits are the pane's footer: the tree is held at least as
   // tall as the room the surface gave the body, so they sit at its bottom
   // edge however short the rest; a longer pane scrolls them to its end
@@ -953,7 +1391,8 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
           {rest.map(k => action(k))}
         </Box>
       </Box>
-      {plan && <Box key="spacer" flexGrow={1} />}
+      {(subagentsSection || plan) && <Box key="spacer" flexGrow={1} />}
+      {subagentsSection}
       {plan && (
         <Box key="footer" flexDirection="column" width="100%" paddingX={1} marginTop={1} flexShrink={0}>
           {hairline}

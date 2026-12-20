@@ -1,7 +1,27 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, ToolUseSummary } from 'claude-code'
 
-import type { Guard, HandoffConfirm, Live, Picker } from '../types'
+import type { Guard, HandoffConfirm, Live, Picker, Subagent, SubagentsFold } from '../types'
+import {
+  type AgentsDeps,
+  cycleAgent,
+  focusAgent,
+  getAgentRecord,
+  guardAgentEater,
+  hasActiveAgents,
+  onAgentCompact,
+  onAgentReport,
+  onAgentSpawn,
+  onAgentTurnComplete,
+  onAgentTurnStart,
+  onAgentTurnStep,
+  onMainPromptSubmit,
+  resetAgentsState,
+  resolveEffectiveFocus,
+  scanAgentEaters,
+  syncAgentList,
+  wrapUpAgent,
+} from './agents'
 import {
   HEAVY_TOOL_BADGE_FLOOR,
   PRESERVE_MARK,
@@ -44,6 +64,7 @@ import {
   maybeSpillResult,
   pruneSpills,
   resetSpillState,
+  spillsForAgent,
 } from './spill'
 import {
   type SessionDeps,
@@ -70,7 +91,7 @@ import {
   toggle,
 } from './session'
 import { drawStrip } from './strip'
-import { derivePromptHint } from './viewmodel'
+import { derivePromptHint, formatAgentContextTag } from './viewmodel'
 
 export { fmt }
 export { autoCompactNote, isStaleBreakdown, setupOf, wholeOf } from './compact'
@@ -97,6 +118,11 @@ const handoffConfirm = atom({ plugin: 'cc-side-context', key: 'handoffConfirm' }
 // Mirrors whether the pane is open, so the strip's button redraws when it changes
 const paneOpen = atom({ plugin: 'cc-side-context', key: 'paneOpen' } as const, false)
 const savedTokens = atom({ plugin: 'cc-side-context', key: 'savedTokens' } as const, 0)
+const agents = atom({ plugin: 'cc-side-context', key: 'agents' } as const, [] as Subagent[])
+const selectedAgentId = atom({ plugin: 'cc-side-context', key: 'selectedAgentId' } as const, null as string | null)
+const agentGuardTargetIdx = atom({ plugin: 'cc-side-context', key: 'agentGuardTargetIdx' } as const, 0)
+const agentExpanded = atom({ plugin: 'cc-side-context', key: 'agentExpanded' } as const, false)
+const subagentsFold = atom({ plugin: 'cc-side-context', key: 'subagentsFold' } as const, 'auto' as SubagentsFold)
 
 // Several figures change together: they land in one write, one redraw
 const patch = ($: EngineInterface, fn: (l: Live) => Partial<Live>) => update($, live, l => ({ ...l, ...fn(l) }))
@@ -147,6 +173,37 @@ const guardsOf = ($: EngineInterface): GuardsState => ({
 })
 
 const getLiveOf = ($: EngineInterface) => () => read($, live)
+
+const agentsDepsOf = ($: EngineInterface): AgentsDeps => ({
+  after: (ms, fn) => $.clock.after(ms, fn),
+  getAgents: () => read($, agents),
+  setAgents: async next => {
+    await update($, agents, () => next)
+  },
+  getSelectedAgentId: () => read($, selectedAgentId),
+  setSelectedAgentId: async id => {
+    await update($, selectedAgentId, () => id)
+  },
+  setAgentGuardTargetIdx: async fn => {
+    await update($, agentGuardTargetIdx, fn)
+  },
+  setAgentExpanded: async v => {
+    await update($, agentExpanded, () => v)
+  },
+  setSubagentsFold: async fn => {
+    await update($, subagentsFold, fn)
+  },
+  onFocusedComplete: id => {
+    void scanAgentEaters($, id, agentsDepsOf($), true).catch(() => undefined)
+  },
+})
+
+const resolveFocus = async ($: EngineInterface, viewAgentId: string | undefined): Promise<string | null> => {
+  const selected = await read($, selectedAgentId)
+  const { effectiveId, shouldClearSelected } = resolveEffectiveFocus(selected, viewAgentId)
+  if (shouldClearSelected) await update($, selectedAgentId, () => null)
+  return effectiveId
+}
 
 const MAX_SEEN = 200
 const seenBadgeIds = new Set<string>()
@@ -205,6 +262,17 @@ const isDesktop = ($: EngineInterface) =>
     .then(v => v === 'claude-desktop')
     .catch(() => false))
 
+const appendTextOf = (content: readonly { type: string; [field: string]: unknown }[]): string =>
+  content
+    .map(b => (b.type === 'text' && typeof b.text === 'string' ? b.text : ''))
+    .filter(Boolean)
+    .join('\n')
+
+const isSkippedCompactCommand = (result: { text?: string; exitCode?: number }): boolean =>
+  (typeof result.exitCode === 'number' && result.exitCode !== 0) ||
+  (typeof result.text === 'string' &&
+    /\b(nothing to compact|cannot compact|can't compact|compaction failed|failed to compact|error compacting|skipped|no messages)\b/i.test(result.text))
+
 export const register: Register = (on, options) => {
   const quality = typeof options.qualityBudget === 'number' && options.qualityBudget >= 0 ? options.qualityBudget : QUALITY
   const smartCompact = options.smartCompact !== false
@@ -215,6 +283,7 @@ export const register: Register = (on, options) => {
     resetCacheAlarm()
     resetInlineState()
     resetSpillState()
+    await resetAgentsState($, agentsDepsOf($))
     await update($, guardTargetIdx, () => 0)
     await update($, handoffConfirm, () => null)
     await $.command.register({
@@ -232,6 +301,14 @@ export const register: Register = (on, options) => {
     if (e.surface === 'terminal' && !(await isDesktop($))) void open($, sessionDepsOf($))
     remeasure($, sessionDepsOf($))
     $.clock.every(30_000, () => void onTick($, options, sessionDepsOf($)).catch(() => undefined))
+    $.clock.every(5_000, () => {
+      if (!hasActiveAgents()) return
+      void (async () => {
+        if ((await isOpen($)) || isStripShown()) {
+          await syncAgentList($, agentsDepsOf($))
+        }
+      })().catch(() => undefined)
+    })
 
     return next(e)
   })
@@ -243,6 +320,7 @@ export const register: Register = (on, options) => {
     if (e.reason === 'clear' || e.reason === 'resume') {
       resetInlineState()
       resetSpillState()
+      await resetAgentsState($, agentsDepsOf($))
       await update($, guardTargetIdx, () => 0)
       await update($, handoffConfirm, () => null)
       await restart($, sessionDepsOf($))
@@ -260,6 +338,62 @@ export const register: Register = (on, options) => {
       onAction: action => acceptHint($, action),
     }),
   )
+
+  on('command.run', { command: 'compact' }, async ($, e, next) => {
+    await cancelCacheAlarm($)
+    const before = (await read($, live)).snapshot?.tokens
+    const ownId = seq.activeCompactId === null
+    const startedId = seq.activeCompactId ?? ++seq.compactSeq
+    if (ownId) {
+      seq.activeCompactId = startedId
+      await update($, compacting, () => true)
+    }
+    try {
+      const result = await next(e)
+      const innerRecorded = (await read($, live)).compacted?.id === startedId
+      if (innerRecorded || !isSkippedCompactCommand(result)) {
+        const msgs = await $.session.messages().catch(() => [])
+        const l = await read($, live)
+        const after = afterOf(undefined, msgs, l)
+        const rec = await recordCompaction(
+          $,
+          { seenKey: 'cmdSeen', id: startedId, before: before ?? l.snapshot?.tokens, after, markMetric: true },
+          compactDepsOf($),
+        )
+        if (!rec.alreadyMetricBumped) await bumpMetric($, 'compactionsManual')
+      }
+      remeasure($, sessionDepsOf($))
+      return result
+    } finally {
+      if (ownId) {
+        if (seq.activeCompactId === startedId) seq.activeCompactId = null
+        await update($, compacting, () => false)
+      }
+    }
+  }).catch(($, e, next) => next(e))
+
+  on('session.append', { door: ['compaction', 'notice'] }, async ($, e, next) => {
+    const result = await next(e)
+    if (e.agentId || (e.door === 'notice' && e.message.name !== 'compact_boundary')) return result
+    await cancelCacheAlarm($)
+    seq.isRunning = false
+    await update($, compacting, () => false)
+    const l = await read($, live)
+    if (e.door === 'compaction') {
+      const text = appendTextOf(e.message.content)
+      const summary = text.length > 0 ? Math.round(estimate(text) * l.scale) : undefined
+      const after = summary !== undefined ? wholeOf(summary, setupOf(l.snapshot)) : undefined
+      await recordCompaction(
+        $,
+        { seenKey: 'appendSeen', id: seq.activeCompactId, before: l.snapshot?.tokens, after, preferAfter: after !== undefined },
+        compactDepsOf($),
+      )
+    } else {
+      await recordCompaction($, { seenKey: 'boundarySeen', id: seq.activeCompactId, before: l.snapshot?.tokens }, compactDepsOf($))
+    }
+    remeasure($, sessionDepsOf($))
+    return result
+  }).catch(($, e, next) => next(e))
 
   // Observe only: the fill lands now, the breakdown is read in the background
   // so the engine never waits on it
@@ -321,6 +455,7 @@ export const register: Register = (on, options) => {
       await cancelCacheAlarm($)
       resetInlineState()
       resetSpillState()
+      await resetAgentsState($, agentsDepsOf($))
       await update($, guardTargetIdx, () => 0)
       await update($, handoffConfirm, () => null)
       const tokens = typeof e.context_tokens === 'number' && e.context_tokens > 0 ? e.context_tokens : null
@@ -359,7 +494,11 @@ export const register: Register = (on, options) => {
     const summary = typeof e.compact_summary === 'string' && e.compact_summary.length > 0 ? Math.round(estimate(e.compact_summary) * l.scale) : undefined
     const msgs = summary === undefined ? await $.session.messages().catch(() => []) : []
     const after = summary !== undefined ? wholeOf(summary, setupOf(l.snapshot)) : afterOf(undefined, msgs, l)
-    await recordCompaction($, { seenKey: 'postSeen', id: seq.activeCompactId, before: l.snapshot?.tokens, after }, compactDepsOf($))
+    await recordCompaction(
+      $,
+      { seenKey: 'postSeen', id: seq.activeCompactId, before: l.snapshot?.tokens, after, preferAfter: summary !== undefined },
+      compactDepsOf($),
+    )
     remeasure($, sessionDepsOf($))
     return next(e)
   }).catch(($, e, next) => next(e))
@@ -417,6 +556,24 @@ export const register: Register = (on, options) => {
     if ((await read($, live)).fresh !== false) await patch($, () => ({ fresh: false }))
     await update($, handoffConfirm, () => null)
     await closePicker($, sessionDepsOf($))
+    onMainPromptSubmit(agentsDepsOf($))
+    if (!e.command && !(await read($, storage)) && ((await isOpen($)) || isStripShown())) {
+      void refresh($, sessionDepsOf($), 'summary').catch(() => undefined)
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('agent.spawn', async ($, e, next) => {
+    const result = await next(e)
+    if (result.agentId) {
+      const [now, l] = await Promise.all([$.clock.now(), read($, live)])
+      onAgentSpawn($, e, result, l.snapshot?.tokens ?? 0, agentsDepsOf($), now)
+    }
+    return result
+  }).catch(($, e, next) => next(e))
+
+  on('agent.report', async ($, e, next) => {
+    onAgentReport(e, await $.clock.now(), agentsDepsOf($))
     return next(e)
   }).catch(($, e, next) => next(e))
 
@@ -424,9 +581,13 @@ export const register: Register = (on, options) => {
   // measures in between (a rate-limit window moving, the session's first);
   // the last turn's leaves the bar's end as this one starts
   on('turn.start', async ($, e, next) => {
-    await cancelCacheAlarm($)
-    seq.isRunning = true
-    await patch($, l => ({ last: l.snapshot?.tokens ?? l.last, delta: 0 }))
+    if (!e.agentId) {
+      await cancelCacheAlarm($)
+      seq.isRunning = true
+      await patch($, l => ({ last: l.snapshot?.tokens ?? l.last, delta: 0 }))
+    } else {
+      onAgentTurnStart(e.agentId, await $.clock.now(), agentsDepsOf($))
+    }
     return next(e)
   }).catch(($, e, next) => next(e))
 
@@ -434,7 +595,21 @@ export const register: Register = (on, options) => {
   // the stream passes through untouched and nothing waits on the reading
   on('turn.step', async function* ($, e, next) {
     const result = yield* next(e)
-    if (!e.agentId && result.usage !== null) void stepped($, sessionDepsOf($)).catch(() => undefined)
+    if (!e.agentId && result.stopReason === 'compaction') {
+      void (async () => {
+        const l = await read($, live)
+        await recordCompaction($, { seenKey: 'stepSeen', id: seq.activeCompactId, before: l.snapshot?.tokens }, compactDepsOf($))
+        remeasure($, sessionDepsOf($))
+      })().catch(() => undefined)
+    } else if (!e.agentId && result.usage !== null) {
+      void stepped($, sessionDepsOf($)).catch(() => undefined)
+    } else if (e.agentId) {
+      const agentId = e.agentId
+      void $.clock
+        .now()
+        .then(now => onAgentTurnStep(agentId, result, now, agentsDepsOf($)))
+        .catch(() => undefined)
+    }
     return result
   })
 
@@ -446,6 +621,8 @@ export const register: Register = (on, options) => {
       await update($, tick, () => at)
       if (await isOpen($)) void scan($, sessionDepsOf($)).catch(() => undefined)
       await scheduleCacheAlarm($, await read($, live), options, at, (await isDesktop($)) || lastSurface !== 'terminal')
+    } else {
+      onAgentTurnComplete(e.agentId, await $.clock.now(), agentsDepsOf($))
     }
     return next(e)
   })
@@ -458,8 +635,9 @@ export const register: Register = (on, options) => {
     if (e.trigger !== 'precompute' && !e.agentId) await cancelCacheAlarm($)
     const vcs = smartCompact && !isOurs && e.messages.length > 0 ? await readVcsContext($) : undefined
     const instructions = smartCompact && !isOurs && e.messages.length > 0 ? [e.instructions, preserveOf(e.messages, vcs)].filter(Boolean).join('\n\n') : e.instructions
-    const startedId = track ? ++seq.compactSeq : null
-    if (track) {
+    const ownId = track && seq.activeCompactId === null
+    const startedId = track ? (seq.activeCompactId ?? ++seq.compactSeq) : null
+    if (ownId) {
       seq.activeCompactId = startedId
       await update($, compacting, () => true)
     }
@@ -474,15 +652,31 @@ export const register: Register = (on, options) => {
         if (e.trigger === 'auto') $.ui.toast(autoCompactNote(l, before, after, smartCompact), { timeoutMs: 10_000 })
         await remember($, e.messages, result.messages, compactDepsOf($)).catch(() => undefined)
         if (!isOurs) {
-          await recordCompaction($, { seenKey: 'compactSeen', id: startedId, before, after, preferAfter: true }, compactDepsOf($))
+          const rec = await recordCompaction(
+            $,
+            {
+              seenKey: 'compactSeen',
+              id: startedId,
+              before,
+              after,
+              preferAfter: true,
+              exactAfter: result.tokensAfter !== undefined,
+              markMetric: e.trigger === 'auto' || e.trigger === 'manual',
+            },
+            compactDepsOf($),
+          )
           // Fail-open counters: an engine without a store loses only the figure
-          if (e.trigger === 'auto') await bumpMetric($, 'compactionsAuto')
-          else if (e.trigger === 'manual') await bumpMetric($, 'compactionsManual')
+          if (!rec.alreadyMetricBumped) {
+            if (e.trigger === 'auto') await bumpMetric($, 'compactionsAuto')
+            else if (e.trigger === 'manual') await bumpMetric($, 'compactionsManual')
+          }
         }
+      } else if (e.trigger !== 'precompute' && e.agentId && result.skip === undefined) {
+        onAgentCompact(e.agentId, result.tokensAfter, await $.clock.now(), agentsDepsOf($))
       }
       return result
     } finally {
-      if (track) {
+      if (ownId) {
         if (seq.activeCompactId === startedId) seq.activeCompactId = null
         await update($, compacting, () => false)
       }
@@ -493,29 +687,29 @@ export const register: Register = (on, options) => {
   // A guarded call is sent back once with how to make it smaller; a guard
   // that fails lets the call through
   on('tool.call', { tool: 'Read' }, async ($, e, next) => {
-    const deny = await guardCall($, { tool: 'Read', input: e as unknown as Record<string, unknown> }, guardsOf($))
+    const deny = await guardCall($, { tool: 'Read', input: e as unknown as Record<string, unknown>, agentId: e.agentId }, guardsOf($))
     return deny ? { deny } : next(e)
   }).catch(($, e, next) => next(e))
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
-    const deny = await guardCall($, { tool: 'Bash', input: e as unknown as Record<string, unknown> }, guardsOf($))
+    const deny = await guardCall($, { tool: 'Bash', input: e as unknown as Record<string, unknown>, agentId: e.agentId }, guardsOf($))
     return deny ? { deny } : next(e)
   }).catch(($, e, next) => next(e))
 
   on('tool.call', { tool: 'Grep' }, async ($, e, next) => {
-    const deny = await guardCall($, { tool: 'Grep', input: e as unknown as Record<string, unknown> }, guardsOf($))
+    const deny = await guardCall($, { tool: 'Grep', input: e as unknown as Record<string, unknown>, agentId: e.agentId }, guardsOf($))
     return deny ? { deny } : next(e)
   }).catch(($, e, next) => next(e))
 
   on('tool.call', { tool: 'WebFetch' }, async ($, e, next) => {
-    const deny = await guardCall($, { tool: 'WebFetch', input: e as unknown as Record<string, unknown> }, guardsOf($))
+    const deny = await guardCall($, { tool: 'WebFetch', input: e as unknown as Record<string, unknown>, agentId: e.agentId }, guardsOf($))
     return deny ? { deny } : next(e)
   }).catch(($, e, next) => next(e))
 
   on('tool.call', { tool: /^mcp__/ }, async ($, e, next) => {
     const tool = (e as unknown as { tool?: unknown }).tool
     if (typeof tool !== 'string') return next(e)
-    const deny = await guardCall($, { tool, input: e as unknown as Record<string, unknown> }, guardsOf($))
+    const deny = await guardCall($, { tool, input: e as unknown as Record<string, unknown>, agentId: e.agentId }, guardsOf($))
     return deny ? { deny } : next(e)
   }).catch(($, e, next) => next(e))
 
@@ -525,7 +719,7 @@ export const register: Register = (on, options) => {
   on('tool.run', { tool: 'Bash' }, async ($, e, next) => {
     const out = await next(e)
     try {
-      return await maybeSpillResult($, 'Bash', e as { tool_use_id?: string; tool?: string }, out, spillThreshold, delta => bumpSavedTokens($, delta))
+      return await maybeSpillResult($, 'Bash', e as { tool_use_id?: string; tool?: string; agentId?: string }, out, spillThreshold, delta => bumpSavedTokens($, delta))
     } catch {
       return out
     }
@@ -534,7 +728,7 @@ export const register: Register = (on, options) => {
   on('tool.run', { tool: 'Grep' }, async ($, e, next) => {
     const out = await next(e)
     try {
-      return await maybeSpillResult($, 'Grep', e as { tool_use_id?: string; tool?: string }, out, spillThreshold, delta => bumpSavedTokens($, delta))
+      return await maybeSpillResult($, 'Grep', e as { tool_use_id?: string; tool?: string; agentId?: string }, out, spillThreshold, delta => bumpSavedTokens($, delta))
     } catch {
       return out
     }
@@ -543,7 +737,7 @@ export const register: Register = (on, options) => {
   on('tool.run', { tool: 'WebFetch' }, async ($, e, next) => {
     const out = await next(e)
     try {
-      return await maybeSpillResult($, 'WebFetch', e as { tool_use_id?: string; tool?: string }, out, spillThreshold, delta => bumpSavedTokens($, delta))
+      return await maybeSpillResult($, 'WebFetch', e as { tool_use_id?: string; tool?: string; agentId?: string }, out, spillThreshold, delta => bumpSavedTokens($, delta))
     } catch {
       return out
     }
@@ -554,7 +748,7 @@ export const register: Register = (on, options) => {
     try {
       const tool = (e as unknown as { tool?: unknown }).tool
       if (typeof tool !== 'string') return out
-      return await maybeSpillResult($, tool, e as { tool_use_id?: string; tool?: string }, out, spillThreshold, delta => bumpSavedTokens($, delta))
+      return await maybeSpillResult($, tool, e as { tool_use_id?: string; tool?: string; agentId?: string }, out, spillThreshold, delta => bumpSavedTokens($, delta))
     } catch {
       return out
     }
@@ -686,20 +880,61 @@ export const register: Register = (on, options) => {
     return result
   }).catch(($, e, next) => next(e))
 
+  // Surface live subagent context in native Background tasks / agent rows
+  on('ui.render', { component: 'AgentRow' }, ($, e, next) => {
+    const rec = getAgentRecord(e.props.id)
+    const tokens = Math.max(e.props.tokenCount ?? 0, rec?.tokens ?? 0)
+    const window = e.props.contextWindowSize ?? rec?.window
+    const tag = formatAgentContextTag({
+      tokens,
+      window,
+      isFork: rec?.isFork,
+      baseTokens: rec?.baseTokens,
+      phase: e.props.status,
+      reportTokens: rec?.reportTokens,
+    })
+    if (!tag || e.props.label.startsWith(`[${tag}]`)) return next(e)
+    const nextLabel = e.props.label ? `[${tag}] ${e.props.label}` : `[${tag}]`
+    return next({ ...e, props: { ...e.props, label: nextLabel } })
+  }).catch(($, e, next) => next(e))
+
+  // Surface live subagent context on subagent Spinner rows (leaves Main untouched)
+  on('ui.render', { component: 'Spinner' }, ($, e, next) => {
+    const rec = e.requestId ? getAgentRecord(e.requestId) : undefined
+    if (!rec || rec.tokens <= 0) return next(e)
+    const tag = formatAgentContextTag({
+      tokens: rec.tokens,
+      window: rec.window,
+      isFork: rec.isFork,
+      baseTokens: rec.baseTokens,
+      phase: rec.phase,
+    })
+    if (!tag) return next(e)
+    const base = e.props.suffix || '…'
+    if (base.includes(tag)) return next(e)
+    return next({ ...e, props: { ...e.props, suffix: `${base} · ${tag}` } })
+  }).catch(($, e, next) => next(e))
+
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
     const deps = sessionDepsOf($)
     markStripShown()
-    const l = await read($, live)
-    const snapshot = l.snapshot
+    const [l, isPaneOpen, agentList, focusedAgentId] = await Promise.all([
+      read($, live),
+      isOpen($),
+      read($, agents),
+      resolveFocus($, e.props.view?.agentId),
+    ])
     void (await read($, paneOpen))
-    const isPaneOpen = await isOpen($)
+    const snapshot = l.snapshot
     const surface = (await isDesktop($)) ? 'desktop' : e.surface
     // The terminal docks the pane beside the transcript, where it already
-    // shows all the strip would: the strip waits until it is closed
-    if (surface === 'terminal' && isPaneOpen) return next(e)
+    // shows all the strip would: the strip waits until it is closed — except
+    // when viewing a subagent transcript, where the strip stays visible for it
+    if (surface === 'terminal' && isPaneOpen && !e.props.view?.agentId) return next(e)
     if (!snapshot) void measureOnce($, deps).catch(() => undefined)
     const now = Math.max(await read($, tick), await $.clock.now())
+    const aDeps = agentsDepsOf($)
     return drawStrip(
       $.ui.resolve(e),
       {
@@ -717,6 +952,8 @@ export const register: Register = (on, options) => {
         cacheEnd: cacheEndOf(l, options),
         cacheTtlMs: effectiveTtlMs(l, options),
         history: l.history,
+        agents: agentList,
+        focusedAgentId,
       },
       {
         details: () => {
@@ -732,6 +969,8 @@ export const register: Register = (on, options) => {
             if (res && !isPaneOpen) void open($, deps).catch(() => undefined)
           })
         },
+        backToMain: () => void focusAgent($, null, aDeps).catch(() => undefined),
+        wrapUpAgent: (id: string) => void wrapUpAgent($, id, aDeps).catch(() => undefined),
       },
     )
   })
@@ -739,29 +978,75 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const ui = $.ui.resolve(e)
     const deps = sessionDepsOf($)
-    const l = await read($, live)
-    const isStorage = await read($, storage)
-    const targetIdx = await read($, guardTargetIdx)
+    const aDeps = agentsDepsOf($)
+    const [
+      l,
+      isStorage,
+      targetIdx,
+      agentTargetIdx,
+      isExpanded,
+      isAgentExpanded,
+      gs,
+      pkr,
+      hc,
+      saved,
+      agentList,
+      focusedAgentId,
+      foldNow,
+      tickNow,
+      clockNow,
+      desktopNow,
+    ] = await Promise.all([
+      read($, live),
+      read($, storage),
+      read($, guardTargetIdx),
+      read($, agentGuardTargetIdx),
+      read($, expanded),
+      read($, agentExpanded),
+      read($, guards),
+      read($, picker),
+      read($, handoffConfirm),
+      read($, savedTokens),
+      read($, agents),
+      resolveFocus($, e.props.view?.agentId),
+      read($, subagentsFold),
+      read($, tick),
+      $.clock.now(),
+      isDesktop($),
+    ])
+    const now = Math.max(tickNow, clockNow)
+    if (focusedAgentId) {
+      const rec = getAgentRecord(focusedAgentId)
+      if (!rec || rec.window === undefined) void syncAgentList($, aDeps, false).catch(() => undefined)
+      void scanAgentEaters($, focusedAgentId, aDeps).catch(() => undefined)
+    }
     const data = {
       live: l,
-      expanded: await read($, expanded),
+      expanded: isExpanded,
       storage: isStorage,
       compacting: await read($, compacting),
-      guards: await read($, guards),
+      guards: gs,
       guardTargetIdx: targetIdx,
-      picker: await read($, picker),
-      handoffConfirm: await read($, handoffConfirm),
-      now: Math.max(await read($, tick), await $.clock.now()),
+      picker: pkr,
+      handoffConfirm: hc,
+      now,
       columns: e.props.bodyColumns,
-      desktop: await isDesktop($),
+      desktop: desktopNow,
       surface: e.surface,
       rows: e.props.placement === 'dock' ? e.props.scroll?.bodyRows : undefined,
       // The page's room, whatever the placement: its footer stands on it
       bodyRows: e.props.scroll?.bodyRows,
+      placement: e.props.placement,
       quality,
       cacheEnd: cacheEndOf(l, options),
       isRunning: seq.isRunning,
-      savedTokens: await read($, savedTokens),
+      savedTokens: saved,
+      agents: agentList,
+      focusedAgentId,
+      agentGuardTargetIdx: agentTargetIdx,
+      agentExpanded: isAgentExpanded,
+      agentSpills: focusedAgentId ? spillsForAgent(focusedAgentId) : undefined,
+      subagentsFold: foldNow,
     }
     // Started once every read is in, so the figures it writes redraw the pane
     if (!l.snapshot) void measureOnce($, deps).catch(() => undefined)
@@ -812,6 +1097,16 @@ export const register: Register = (on, options) => {
         exact: () => void refresh($, deps, 'full').catch(() => undefined),
         resume: () => void resumePressed($, deps).catch(() => undefined),
         pick: (id: string) => void pick($, deps, id),
+        inspectAgent: (id: string) => void focusAgent($, id, aDeps).catch(() => undefined),
+        cycleAgent: () => void cycleAgent($, focusedAgentId, now, isExpanded, aDeps).catch(() => undefined),
+        backToMain: () => void focusAgent($, null, aDeps).catch(() => undefined),
+        wrapUpAgent: (id: string) => void wrapUpAgent($, id, aDeps).catch(() => undefined),
+        guardAgent: () => {
+          if (focusedAgentId) void guardAgentEater($, focusedAgentId, guardsOf($), l.scale, agentTargetIdx, aDeps).catch(() => undefined)
+        },
+        cycleAgentGuard: () => void update($, agentGuardTargetIdx, i => i + 1),
+        toggleAgentExpanded: () => void update($, agentExpanded, v => !v),
+        toggleSubagentsFold: (currentlyOpen: boolean) => void update($, subagentsFold, () => (currentlyOpen ? 'closed' : 'open')),
       },
     )
   })

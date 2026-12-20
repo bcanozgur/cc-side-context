@@ -26,6 +26,7 @@ export type SpillRecord = {
   keptTokens: number
   savedTokens: number
   path: string
+  agentId?: string
 }
 
 const spilledByToolUseId = new Map<string, SpillRecord>()
@@ -33,6 +34,19 @@ let allowNextFull = false
 
 export const getSpillRecord = (toolUseId: string): SpillRecord | undefined =>
   toolUseId ? spilledByToolUseId.get(toolUseId) : undefined
+
+export function spillsForAgent(agentId: string): { count: number; savedTokens: number } {
+  if (!agentId) return { count: 0, savedTokens: 0 }
+  let count = 0
+  let savedTokens = 0
+  for (const rec of spilledByToolUseId.values()) {
+    if (rec.agentId === agentId) {
+      count++
+      savedTokens += rec.savedTokens
+    }
+  }
+  return { count, savedTokens }
+}
 
 export const isAllowNextFullArmed = (): boolean => allowNextFull
 
@@ -320,7 +334,7 @@ const persistedPathOf = (tool: string, rec: ToolRunOutput): { path: string; size
 export async function maybeSpillResult<T>(
   $: EngineInterface,
   toolName: string,
-  e: { tool_use_id?: string; tool?: string },
+  e: { tool_use_id?: string; tool?: string; agentId?: string },
   out: T,
   threshold: number,
   onSaved?: (savedTokens: number) => void | Promise<void>,
@@ -355,7 +369,15 @@ export async function maybeSpillResult<T>(
           const keptTokens = estimate(preview)
           const savedTokens = Math.max(0, inlineTokens - keptTokens)
           if (typeof e.tool_use_id === 'string' && e.tool_use_id) {
-            recordSpill({ toolUseId: e.tool_use_id, tool, origTokens: fullTokens, keptTokens, savedTokens, path })
+            recordSpill({
+              toolUseId: e.tool_use_id,
+              tool,
+              origTokens: fullTokens,
+              keptTokens,
+              savedTokens,
+              path,
+              ...(typeof e.agentId === 'string' && e.agentId ? { agentId: e.agentId } : {}),
+            })
           }
           await bumpMetric($, 'spillsCount', 1)
           await bumpMetric($, 'spilledTokensSaved', savedTokens)
@@ -393,7 +415,15 @@ export async function maybeSpillResult<T>(
     const keptTokens = estimate(preview)
     const savedTokens = Math.max(0, origTokens - keptTokens)
     if (typeof e.tool_use_id === 'string' && e.tool_use_id) {
-      recordSpill({ toolUseId: e.tool_use_id, tool, origTokens, keptTokens, savedTokens, path })
+      recordSpill({
+        toolUseId: e.tool_use_id,
+        tool,
+        origTokens,
+        keptTokens,
+        savedTokens,
+        path,
+        ...(typeof e.agentId === 'string' && e.agentId ? { agentId: e.agentId } : {}),
+      })
     }
     await bumpMetric($, 'spillsCount', 1)
     await bumpMetric($, 'spilledTokensSaved', savedTokens)

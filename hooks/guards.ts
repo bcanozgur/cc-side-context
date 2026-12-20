@@ -275,13 +275,17 @@ export async function sizeOf($: EngineInterface, path: string): Promise<number |
   return typeof text === 'string' ? estimate(text) : Math.ceil(bytes / 4)
 }
 
-export async function guardCall($: EngineInterface, call: { tool: string; input: Record<string, unknown> }, guards: GuardsState) {
+export async function guardCall(
+  $: EngineInterface,
+  call: { tool: string; input: Record<string, unknown>; agentId?: string },
+  guards: GuardsState,
+) {
   const now = await $.clock.now()
   const hit = guardHit(await guards.read(), call, now)
   if (!hit) return undefined
   for (const [k, at] of denied) if (now - at > RETRY_WINDOW) denied.delete(k)
   const idKey = hit.tool === 'Bash' ? bashKey(hit.key) : hit.tool === 'WebFetch' ? hit.key.toLowerCase() : hit.key
-  const id = `${hit.tool}\u0000${idKey}`
+  const id = `${call.agentId ?? 'main'}\u0000${hit.tool}\u0000${idKey}`
   if (denied.has(id)) {
     denied.delete(id)
     return undefined

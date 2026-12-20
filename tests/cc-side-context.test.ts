@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import type { On, SessionMessage, SessionUsage, UiPane } from 'claude-code'
+import type { AgentInfo, On, SessionMessage, SessionUsage, UiPane } from 'claude-code'
 import type { TestBody } from 'claude-code/testing'
 
 import {
@@ -47,24 +47,31 @@ import { getCapReasons, getCaps, redactSafe, resetCaps } from '../hooks/caps'
 import { REPO_GUARDS, guardRoots } from '../hooks/guards'
 import { HANDOFF, HANDOFF_IGNORE, RESUME, handoffPressed, safeBranchSlug } from '../hooks/handoff'
 import { EMPTY_METRICS, bumpMetric, readMetrics } from '../hooks/metrics'
+import { wrapUpAgent } from '../hooks/agents'
 import { shownEaters } from '../hooks/pane'
-import { meterSource, unfollowOffset } from '../hooks/pane-web'
+import { drawPane } from '../hooks/pane'
+import { drawWebPane, meterSource, unfollowOffset } from '../hooks/pane-web'
 import { register } from '../hooks/register'
 import { autoCompactNote, cacheEndOf, isStaleBreakdown, pinOf, setupOf, toSnapshot, wholeOf, windowOf } from '../hooks/register'
-import { SPILL_DIR, SPILL_MAX_BYTES, SPILL_TTL_MS, buildSpillPreview, maybeSpillResult, pruneSpills, resetSpillState } from '../hooks/spill'
+import { SPILL_DIR, SPILL_MAX_BYTES, SPILL_TTL_MS, buildSpillPreview, maybeSpillResult, pruneSpills, resetSpillState, spillsForAgent } from '../hooks/spill'
+import { drawStrip } from '../hooks/strip'
 import {
   type PaneData,
   RUNWAY_SHOW_TURNS_MAX,
+  deriveAgentFocusView,
   derivePaneView,
   derivePromptHint,
   deriveRunway,
+  deriveSubagentsView,
   deriveTurnZeroAudit,
+  formatAgentContextTag,
   formatResetIn,
   formatRunwayText,
+  isSubagentsTrayOpen,
   sparklineSvg,
   sparklineText,
 } from '../hooks/viewmodel'
-import type { Live, Snapshot } from '../types'
+import type { Live, Snapshot, Subagent } from '../types'
 
 const PANE = 'side-context'
 const START = { cwd: '/tmp', surface: 'terminal', isInteractive: true } as const
@@ -4968,4 +4975,1368 @@ test('Live UX Fix 5: Bash persistedOutputPath rescues hidden errors, strips pers
   }
   expect(bypassed.result.stdout).toBe(truncatedStdout)
   expect(bypassed.result.persistedOutputPath).toBe(persistedPath)
+})
+
+test('AbovePrompt strip meter expands to fill available width on desktop and terminal', async ($, on) => {
+  const { clock } = engine(on)
+  on('ui.render', { component: 'AbovePrompt' }, () => ({ type: 'Box', props: {}, children: [] }) as never)
+  await $.session.start({ ...START, surface: 'desktop' })
+  await clock.settle()
+
+  type Node = { type?: string; key?: string; props?: Record<string, unknown>; children?: unknown[] }
+  const findBy = (node: unknown, pred: (n: Node) => boolean): Node | undefined => {
+    if (!node || typeof node !== 'object') return undefined
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const found = findBy(item, pred)
+        if (found) return found
+      }
+      return undefined
+    }
+    const rec = node as Node
+    if (pred(rec)) return rec
+    return Array.isArray(rec.children) ? findBy(rec.children, pred) : undefined
+  }
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string') return node
+    if (!node || typeof node !== 'object') return ''
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    const rec = node as Node
+    return Array.isArray(rec.children) ? rec.children.map(textOf).join('') : ''
+  }
+
+  // Desktop: left group flexGrows, meter box stretches to 100%, SVG width scales with bodyColumns
+  for (const [cols, minSvgW] of [
+    [90, 200],
+    [120, 400],
+  ] as const) {
+    const band = await strip($, 'desktop', cols)
+    await clock.settle()
+    const drawn = (await band.drawn()) as Node
+    const stripRoot = findBy(drawn, n => n.props?.justifyContent === 'space-between')
+    expect(stripRoot).toBeDefined()
+    const left = stripRoot?.children?.[0] as Node | undefined
+    expect(left?.props?.flexGrow).toBe(1)
+    const meterNode = findBy(drawn, n => n.key === 'meter' || n.props?.key === 'meter')
+    expect(meterNode?.props?.width).toBe(0)
+    expect(meterNode?.props?.flexGrow).toBe(1)
+    expect(meterNode?.props?.minWidth).toBe(10)
+    const meterRoot = meterNode?.children?.[0] as Node | undefined
+    expect(meterRoot?.props?.width).toBe('100%')
+    const svg = findBy(meterNode, n => n.type === 'Svg')
+    expect(typeof svg?.props?.width).toBe('number')
+    expect(svg?.props?.width as number).toBeGreaterThan(minSvgW)
+    await band.unmount()
+  }
+
+  // Terminal (with pane closed): bar expands past the old 40-cell cap at 120 cols and stays >= 16 at 80 cols
+  await $.session.start(START)
+  await $.command.run(run('off'))
+  await clock.settle()
+
+  const wideTerm = await strip($, 'terminal', 120)
+  await clock.settle()
+  const wideMeter = findBy(await wideTerm.drawn(), n => n.key === 'meter' || n.props?.key === 'meter')
+  expect(wideMeter).toBeDefined()
+  expect(textOf(wideMeter).length).toBeGreaterThan(40)
+  await wideTerm.unmount()
+
+  const narrowTerm = await strip($, 'terminal', 80)
+  await clock.settle()
+  const narrowMeter = findBy(await narrowTerm.drawn(), n => n.key === 'meter' || n.props?.key === 'meter')
+  expect(narrowMeter).toBeDefined()
+  expect(textOf(narrowMeter).length).toBeGreaterThanOrEqual(16)
+  await narrowTerm.unmount()
+})
+
+test('Desktop /compact via command.run drops strip, side pane, and runway immediately and retries stale breakdown', async ($, on) => {
+  const current = compactWindow(308_000)
+  const staleUsage = { input_tokens: 308_000, output_tokens: 500, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+  current.context.breakdown = { ...current.context.breakdown!, apiUsage: staleUsage }
+  let msgs: SessionMessage[] = transcript
+  const { clock } = engine(on, current, () => msgs)
+  mock.store(on)
+  on('ui.render', { component: 'AbovePrompt' }, () => ({ type: 'Box', props: {}, children: [] }) as never)
+  on('command.run', { command: 'compact' }, () => {
+    msgs = [{ role: 'user', text: 'Compact summary of the session.', toolUses: [] }]
+    return { text: 'Compacted' }
+  })
+
+  await $.session.start({ ...START, surface: 'desktop' })
+  await clock.settle()
+  // Build pre-compact growth history so ~N turns runway is visible
+  for (const tokens of [260_000, 280_000, 308_000]) {
+    current.context = { ...compactWindow(tokens).context, breakdown: { ...current.context.breakdown!, totalTokens: tokens, apiUsage: staleUsage } }
+    await $.session.measure({ context: { ...current.context, breakdown: undefined }, rateLimits: big.rateLimits, cost: big.cost, changed: ['context'] })
+    await clock.settle()
+  }
+
+  const band = await strip($, 'desktop', 140)
+  const pane = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'Pane',
+    requestId: PANE,
+    props: { title: 'Context', isFocused: false, bodyColumns: 52, placement: 'dock' } as never,
+  })
+  await clock.settle()
+  expect(JSON.stringify(await band.drawn())).toContain('Near auto-compact')
+  expect(JSON.stringify(await band.drawn())).toContain('turns')
+
+  await $.command.run({ command: 'compact', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 140 } })
+  await clock.settle()
+  // Immediately drops on strip and side pane; stale ~N turns runway cleared
+  const stripAfter = JSON.stringify(await band.drawn())
+  const paneAfter = JSON.stringify(await pane.drawn())
+  expect(stripAfter).toContain('Healthy')
+  expect(stripAfter).not.toContain('77%')
+  expect(stripAfter).not.toContain('turns')
+  expect(paneAfter).toContain('Healthy')
+  expect(paneAfter).not.toContain('77%')
+  expect(paneAfter).not.toContain('turns to limit')
+
+  // First 500ms remeasure still sees stale breakdown -> keeps Healthy and schedules retry at 1.5s
+  await clock.advance(600)
+  expect(JSON.stringify(await band.drawn())).toContain('Healthy')
+  expect(JSON.stringify(await band.drawn())).not.toContain('77%')
+
+  // Now fresh post-compact breakdown arrives before the 1.5s retry
+  const freshCats = current.context.breakdown!.categories.map(c =>
+    c.name === 'Messages' ? { ...c, tokens: 35_000 } : c.kind === 'free' ? { ...c, tokens: 318_000 } : c,
+  )
+  current.context = {
+    ...compactWindow(308_000).context,
+    breakdown: { ...current.context.breakdown!, totalTokens: 48_700, categories: freshCats, apiUsage: null },
+  }
+  await clock.advance(1_600)
+  const stripFresh = JSON.stringify(await band.drawn())
+  const paneFresh = JSON.stringify(await pane.drawn())
+  expect(stripFresh).toContain('12%')
+  expect(paneFresh).toContain('12%')
+  const doctor = ((await $.command.run(run('doctor'))) as { text: string }).text
+  expect(doctor).toContain('compactions 0 auto, 1 manual')
+  await band.unmount()
+  await pane.unmount()
+})
+
+test('session.append compact_boundary and companion compaction rows update views and count once', async ($, on) => {
+  const current = compactWindow(308_000)
+  const staleUsage = { input_tokens: 308_000, output_tokens: 500, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+  current.context.breakdown = { ...current.context.breakdown!, apiUsage: staleUsage }
+  const { clock } = engine(on, current)
+  mock.store(on)
+  on('ui.render', { component: 'AbovePrompt' }, () => ({ type: 'Box', props: {}, children: [] }) as never)
+  on('session.append', (_$, e, next) => next(e))
+
+  await $.session.start({ ...START, surface: 'desktop' })
+  await clock.settle()
+  const band = await strip($, 'desktop', 140)
+  const pane = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'Pane',
+    requestId: PANE,
+    props: { title: 'Context', isFocused: false, bodyColumns: 52, placement: 'dock' } as never,
+  })
+  await clock.settle()
+  expect(JSON.stringify(await band.drawn())).toContain('77%')
+
+  await $.session.append({
+    door: 'notice',
+    origin: { kind: 'system' },
+    uuid: 'u-boundary',
+    message: { type: 'system', name: 'compact_boundary', content: [{ type: 'text', text: 'Conversation compacted' }] },
+  } as never)
+  await $.session.append({
+    door: 'compaction',
+    origin: { kind: 'system' },
+    uuid: 'u-summary-1',
+    message: { type: 'user', role: 'user', content: [{ type: 'text', text: 'This session is being continued from a short summary.' }] },
+  } as never)
+  // Companion compaction row within 5s must not double-count
+  await clock.advance(200)
+  await $.session.append({
+    door: 'compaction',
+    origin: { kind: 'system' },
+    uuid: 'u-summary-2',
+    message: { type: 'user', role: 'user', content: [{ type: 'text', text: 'Kept recent user message.' }] },
+  } as never)
+  await clock.settle()
+
+  expect(JSON.stringify(await band.drawn())).toContain('Healthy')
+  expect(JSON.stringify(await band.drawn())).not.toContain('77%')
+  expect(JSON.stringify(await pane.drawn())).toContain('Healthy')
+  const stats = await $.command.run(run('stats'))
+  expect(stats.text).toContain('compactions 1')
+  await band.unmount()
+  await pane.unmount()
+})
+
+test('command.run compact wrapping session.compact, session.append, and PostCompact counts compaction and metric once', async ($, on) => {
+  const current = compactWindow(308_000)
+  const { clock } = engine(on, current)
+  mock.store(on)
+  on('classic.PostCompact', () => ({}))
+  on('session.append', (_$, e, next) => next(e))
+  on('session.compact', () => ({
+    messages: [{ role: 'user' as const, text: 'Compact summary.', toolUses: [] }],
+    tokensBefore: 308_000,
+    tokensAfter: 20_000,
+  }))
+  on('command.run', { command: 'compact' }, async () => {
+    await $.session.compact({ trigger: 'manual', messages: transcript })
+    await $.session.append({
+      door: 'compaction',
+      origin: { kind: 'system' },
+      uuid: 'u-wrap-summary',
+      message: { type: 'user', role: 'user', content: [{ type: 'text', text: 'Compact summary.' }] },
+    } as never)
+    await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'Compact summary.' })
+    return { text: 'Compacted' }
+  })
+
+  await $.session.start({ ...START, surface: 'desktop' })
+  await clock.settle()
+  await $.command.run({ command: 'compact', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 140 } })
+  await clock.settle()
+
+  const stats = await $.command.run(run('stats'))
+  expect(stats.text).toContain('compactions 1')
+  const doctor = ((await $.command.run(run('doctor'))) as { text: string }).text
+  expect(doctor).toContain('compactions 0 auto, 1 manual')
+})
+
+test('SessionStart(compact) with stale pre-compact messages does not poison PostCompact summary size', async ($, on) => {
+  const current = compactWindow(308_000)
+  const staleUsage = { input_tokens: 308_000, output_tokens: 500, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+  current.context.breakdown = { ...current.context.breakdown!, apiUsage: staleUsage }
+  // Simulate pre-compact transcript still oversized (> 90% of before)
+  const hugeText = 'x'.repeat(1_200_000)
+  const { clock } = engine(on, current, () => [{ role: 'user', text: hugeText, toolUses: [] }])
+  on('ui.render', { component: 'AbovePrompt' }, () => ({ type: 'Box', props: {}, children: [] }) as never)
+  on('classic.SessionStart', () => ({}))
+  on('classic.PostCompact', () => ({}))
+
+  await $.session.start({ ...START, surface: 'desktop' })
+  await clock.settle()
+  const band = await strip($, 'desktop', 140)
+  await clock.settle()
+  expect(JSON.stringify(await band.drawn())).toContain('77%')
+
+  await $.classic.SessionStart({ source: 'compact' })
+  await clock.settle()
+  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'Short summary after compaction.' })
+  await clock.settle()
+
+  const drawn = JSON.stringify(await band.drawn())
+  expect(drawn).toContain('Healthy')
+  expect(drawn).not.toContain('77%')
+  const stats = await $.command.run(run('stats'))
+  expect(stats.text).toContain('compactions 1')
+  await band.unmount()
+})
+
+test('stale turn.step after compaction is ignored; real post-compact step updates bar and stopReason compaction records it', async ($, on) => {
+  const current = compactWindow(308_000)
+  const staleUsage = { input_tokens: 308_000, output_tokens: 500, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+  current.context.breakdown = { ...current.context.breakdown!, apiUsage: staleUsage }
+  const panes: UiPane[] = []
+  const clock = mock.clock(on, { now: 1_000_000 })
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: START.cwd }))
+  on('session.measure', (_$, e) => ({ changed: e.changed }))
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  on('turn.complete', (_$, e) => ({ text: e.answer, usage: e.usage }))
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('command.register', () => ({ value: { command: 'side-context' } }))
+  on('session.usage', () => ({ value: current }))
+  on('session.messages', () => ({ value: transcript }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.panes', () => ({ value: panes }))
+  on('ui.open', (_$, e) => {
+    if (!panes.some(p => p.id === e.id)) panes.push({ id: e.id, title: e.title ?? e.id, isShown: true, isFocused: false, isPlaced: true })
+    return { value: { isPlaced: true } }
+  })
+  on('ui.close', (_$, e) => {
+    const i = panes.findIndex(p => p.id === e.id)
+    if (i >= 0) panes.splice(i, 1)
+    return { value: undefined }
+  })
+  on('ui.render', { component: 'AbovePrompt' }, () => ({ type: 'Box', props: {}, children: [] }) as never)
+  on('session.compact', () => ({
+    messages: [{ role: 'user' as const, text: 'Summary.', toolUses: [] }],
+    tokensBefore: 308_000,
+    tokensAfter: 20_000,
+  }))
+  on('turn.step', async function* (_$, e) {
+    const reply = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, model: 'claude-opus-5-5' }
+    return {
+      turnId: e.turnId,
+      index: e.index,
+      answer: '',
+      toolUses: [],
+      stopReason: (e.index === 99 ? 'compaction' : 'tool_use') as 'compaction' | 'tool_use',
+      usage: reply,
+    }
+  })
+
+  await $.session.start({ ...START, surface: 'desktop' })
+  await clock.settle()
+  const band = await strip($, 'desktop', 140)
+  await clock.settle()
+
+  await $.session.compact({ trigger: 'manual', messages: transcript })
+  await clock.settle()
+  expect(JSON.stringify(await band.drawn())).toContain('Healthy')
+
+  // Stale turn.step still reporting 308k must NOT overwrite Healthy or wipe compacted
+  await $.turn.start({ text: 'after', turnId: 't-after' })
+  await step($, 0)
+  await clock.settle()
+  expect(JSON.stringify(await band.drawn())).toContain('Healthy')
+  expect(JSON.stringify(await band.drawn())).not.toContain('77%')
+
+  // Real post-compact step updates bar cleanly
+  current.context = {
+    ...compactWindow(56_000).context,
+    breakdown: { ...current.context.breakdown!, totalTokens: 56_000, apiUsage: null },
+  }
+  await step($, 1)
+  await clock.settle()
+  expect(JSON.stringify(await band.drawn())).toContain('14%')
+
+  // Server/in-turn stopReason: 'compaction' also records compaction
+  await step($, 99)
+  await clock.settle()
+  const stats = await $.command.run(run('stats'))
+  expect(stats.text).toContain('compactions 2')
+  await band.unmount()
+})
+
+test('unhooked compaction fallback drops stale usage.context.tokens on prompt.submit when breakdown drops with apiUsage null', async ($, on) => {
+  const current = compactWindow(308_000)
+  const { clock } = engine(on, current)
+  on('ui.render', { component: 'AbovePrompt' }, () => ({ type: 'Box', props: {}, children: [] }) as never)
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+
+  await $.session.start({ ...START, surface: 'desktop' })
+  await clock.settle()
+  const band = await strip($, 'desktop', 140)
+  const pane = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'Pane',
+    requestId: PANE,
+    props: { title: 'Context', isFocused: false, bodyColumns: 52, placement: 'dock' } as never,
+  })
+  await clock.settle()
+  expect(JSON.stringify(await band.drawn())).toContain('77%')
+
+  // Bypass all compact hooks: usage.context.tokens stays stale at 308k while breakdown drops to 48k with apiUsage: null
+  const freshCats = current.context.breakdown!.categories.map(c =>
+    c.name === 'Messages' ? { ...c, tokens: 35_000 } : c.kind === 'free' ? { ...c, tokens: 318_000 } : c,
+  )
+  current.context = {
+    ...compactWindow(308_000).context,
+    breakdown: { ...current.context.breakdown!, totalTokens: 48_000, categories: freshCats, apiUsage: null },
+  }
+  await $.prompt.submit({ text: 'continue after unhooked compact', wait: false, origin: { kind: 'user' } } as never)
+  await clock.settle()
+
+  expect(JSON.stringify(await band.drawn())).toContain('Healthy')
+  expect(JSON.stringify(await band.drawn())).toContain('12%')
+  expect(JSON.stringify(await pane.drawn())).toContain('Healthy')
+  expect(JSON.stringify(await pane.drawn())).toContain('12%')
+  await band.unmount()
+  await pane.unmount()
+})
+
+// --- Subagent context visibility & interactive controls ---
+
+const makeAgent = (overrides: Partial<Subagent> & Pick<Subagent, 'id'>): Subagent => ({
+  origin: 'spawn',
+  name: overrides.id,
+  description: `Task ${overrides.id}`,
+  type: 'Explore',
+  kind: 'local_agent',
+  phase: 'running',
+  label: `Working on ${overrides.id}`,
+  tokens: 50_000,
+  window: 200_000,
+  samples: [],
+  stepDelta: 0,
+  startedAt: 1_000_000,
+  turns: 1,
+  steps: 1,
+  compactions: 0,
+  ...overrides,
+})
+
+test('Subagents 1: turn.start with agentId does not set seq.isRunning or zero Main delta', async ($, on) => {
+  const current: SessionUsage = { ...usage, context: { ...usage.context } }
+  const { clock } = engine(on, current)
+  on('ui.render', { component: 'AbovePrompt' }, () => ({ type: 'Box', props: {}, children: [] }) as never)
+  await $.session.start({ ...START, surface: 'desktop' })
+  await clock.settle()
+  const pane = await mount($)
+  const band = await strip($, 'desktop', 140)
+
+  await $.turn.start({ text: 'Main task', turnId: 'main-t1' })
+  current.context = { ...usage.context, tokens: 100_000 }
+  await step($, 0)
+  await clock.settle()
+  await $.turn.complete({ answer: 'Done', turnId: 'main-t1', reason: 'answer' } as never)
+  await clock.settle()
+
+  // Advance past 1h cache expiry while idle so AbovePrompt shows 'cache cold' (only shown when !seq.isRunning)
+  await clock.advance(61 * 60_000)
+  await clock.settle()
+  expect(JSON.stringify(await pane.drawn())).toContain('+16.0k')
+  expect(JSON.stringify(await band.drawn())).toContain('cache cold')
+
+  // Subagent turn.start must NOT flip seq.isRunning (which would hide 'cache cold') or wipe Main delta
+  await $.turn.start({ text: 'Subagent task', turnId: 'sub-t1', agentId: 'ag-isolated' })
+  await clock.settle()
+  expect(JSON.stringify(await pane.drawn())).toContain('+16.0k')
+  expect(JSON.stringify(await band.drawn())).toContain('cache cold')
+
+  // Verify Main turn.start DOES flip seq.isRunning (hiding 'cache cold') and zeroes Main delta
+  await $.turn.start({ text: 'Next main task', turnId: 'main-t2' })
+  await clock.settle()
+  expect(JSON.stringify(await pane.drawn())).not.toContain('+16.0k')
+  expect(JSON.stringify(await band.drawn())).not.toContain('cache cold')
+
+  await pane.unmount()
+  await band.unmount()
+})
+
+test('Subagents 2: deriveSubagentsView & deriveAgentFocusView rules (dwell, windows, forks, sort, cap, nesting, completed, teammate, rate)', () => {
+  const now = 1_010_000
+
+  // Zero-state invisibility
+  expect(deriveSubagentsView([], now, false).isEmpty).toBe(true)
+
+  // 5s dwell gate for active 0-token local subagent
+  const dwelling = makeAgent({ id: 'dwell', tokens: 0, startedAt: now - 2_000 })
+  expect(deriveSubagentsView([dwelling], now, false).isEmpty).toBe(true)
+  // Visible once >= 5s elapsed
+  expect(deriveSubagentsView([dwelling], now + 4_000, false).items).toHaveLength(1)
+
+  // Heterogeneous windows: 200k Haiku at 160k is 80% error (hotAgent), independent of Main's 400k qualityBudget
+  const hotHaiku = makeAgent({ id: 'haiku-hot', name: 'haiku-hot', model: 'claude-haiku-4-5', tokens: 160_000, window: 200_000, startedAt: 1_000_000 })
+  const midActive = makeAgent({ id: 'mid', tokens: 80_000, window: 200_000, startedAt: 1_000_100 })
+  const lowActive = makeAgent({ id: 'low', tokens: 20_000, window: 200_000, startedAt: 1_000_200 })
+  const overflowHot = makeAgent({ id: 'overflow-hot', tokens: 150_000, window: 200_000, startedAt: 1_000_050 }) // 75% -> sorts 2nd, above mid/low
+  const failed = makeAgent({ id: 'failed-one', phase: 'failed', tokens: 60_000, window: 200_000, endedAt: 1_005_000 })
+  const idleMate = makeAgent({ id: 'mate-idle', kind: 'in_process_teammate', phase: 'idle', tokens: 0, model: undefined, window: undefined })
+  const doneMain = makeAgent({ id: 'done-1', phase: 'completed', reportTokens: 3_200, reportTo: 'main', endedAt: 1_004_000 })
+  const doneNested = makeAgent({ id: 'done-2', phase: 'completed', reportTokens: 1_500, reportTo: 'mid', endedAt: 1_004_500 })
+
+  const collapsed = deriveSubagentsView([lowActive, idleMate, failed, midActive, hotHaiku, overflowHot, doneMain, doneNested], now, false)
+  expect(collapsed.isEmpty).toBe(false)
+  expect(collapsed.hotAgent?.id).toBe('haiku-hot')
+  expect(collapsed.hotAgent?.pct).toBe(80)
+  expect(collapsed.hotAgent?.pressureColor).toBe('error')
+  expect(collapsed.hasFailed).toBe(true)
+  expect(collapsed.items.map(r => r.id)).toEqual(['haiku-hot', 'overflow-hot', 'mid'])
+  expect(collapsed.hiddenCount).toBe(3)
+  expect(collapsed.hiddenPeakPct).toBe(30) // failed-one at 30%; no summed tokens!
+  expect(collapsed.completedCount).toBe(2)
+  expect(collapsed.returnedToMainTokens).toBe(3_200) // excludes reportTo: 'mid'
+
+  // Expanded view shows all 6 non-completed items in deterministic bucket order (hot>=70, active, failed, idle)
+  const expanded = deriveSubagentsView([lowActive, idleMate, failed, midActive, hotHaiku, overflowHot], now, true)
+  expect(expanded.items.map(r => r.id)).toEqual(['haiku-hot', 'overflow-hot', 'mid', 'low', 'failed-one', 'mate-idle'])
+  const mateRow = expanded.items.find(r => r.id === 'mate-idle')!
+  expect(mateRow.noMetrics).toBe(true)
+  expect(mateRow.pct).toBeNull()
+
+  // Nesting: depth-1 child under visible parent, depth>=2 flattened to depth 1, orphan promoted to depth 0
+  const parent = makeAgent({ id: 'p', tokens: 120_000, window: 200_000, startedAt: 1_000_000 })
+  const child = makeAgent({ id: 'c', parentId: 'p', tokens: 60_000, window: 200_000, startedAt: 1_001_000 })
+  const grandchild = makeAgent({ id: 'g', parentId: 'c', tokens: 20_000, window: 200_000, startedAt: 1_002_000 })
+  const orphan = makeAgent({ id: 'o', parentId: 'done-1', tokens: 40_000, window: 200_000, startedAt: 1_003_000 })
+  const nested = deriveSubagentsView([grandchild, orphan, child, parent, doneMain], now, true)
+  expect(nested.items.map(r => [r.id, r.depth])).toEqual([
+    ['p', 0],
+    ['c', 1],
+    ['g', 1],
+    ['o', 0],
+  ])
+
+  // Fork baseTokens delta & Last 80s rate (never /turn or turns left)
+  const forkAgent = makeAgent({
+    id: 'fork-1',
+    isFork: true,
+    baseTokens: 84_000,
+    tokens: 132_000,
+    window: 200_000,
+    samples: [100_000, 105_000, 110_000, 115_000],
+  })
+  const paneData: PaneData = {
+    live: { snapshot: toSnapshot(usage.context, 'summary', now), delta: 0, last: null, history: [], eaters: [], lastReply: null, warned: { cold: false, quality: false }, stats: { peak: 84_000, compactions: 0, colds: 0 }, scale: 1, exactAt: null, memo: { summaries: [] }, fresh: false, seed: null },
+    expanded: false,
+    storage: false,
+    compacting: false,
+    guards: [],
+    picker: { state: 'closed' },
+    now,
+    columns: 60,
+    quality: 400_000,
+    cacheEnd: null,
+  }
+  const fv = deriveAgentFocusView(forkAgent, paneData, 'terminal')
+  expect(fv.forkDelta).toBe(48_000)
+  expect(fv.inheritedTokens).toBe(84_000)
+  expect(fv.ownWorkTokens).toBe(48_000)
+  expect(fv.ratePerMin).toBe(60_000)
+  expect(fv.rateText).toBe('+60.0k/min')
+  expect(fv.rateText).not.toContain('/turn')
+  expect(fv.rateText).not.toContain('turns left')
+
+  // Main nextStep prioritizes subagent >= 80% when Main itself is below 80%
+  const mainView = derivePaneView({ ...paneData, agents: [hotHaiku] }, 'terminal')
+  expect(mainView.nextStep?.press).toBe('inspectHotAgent')
+  expect(mainView.nextStep?.text).toContain('haiku-hot at 80% of 200.0k')
+})
+
+test('Subagents 3: dual-surface rendering (Main tray, Agent defs rename, zero-state, inline/widget/storage gating, Strip)', async ($, on) => {
+  const { clock } = engine(on)
+  await $.session.start(START)
+  await clock.settle()
+  const ui = { Box: 'Box', Text: 'Text', Button: 'Button', Svg: 'Svg' } as unknown as Parameters<typeof drawPane>[0]
+
+  const snapWithCustomAgents = toSnapshot(
+    {
+      ...usage.context,
+      breakdown: {
+        ...usage.context.breakdown!,
+        categories: [
+          ...usage.context.breakdown!.categories,
+          { name: 'Custom agents', tokens: 2_500, color: 'suggestion', isDeferred: false, kind: 'used' },
+        ],
+      },
+    },
+    'summary',
+    1_000_000,
+  )
+  const baseData: PaneData = {
+    live: { snapshot: snapWithCustomAgents, delta: 0, last: null, history: [], eaters: [], lastReply: null, warned: { cold: false, quality: false }, stats: { peak: 84_000, compactions: 0, colds: 0 }, scale: 1, exactAt: null, memo: { summaries: [] }, fresh: false, seed: null },
+    expanded: false,
+    storage: false,
+    compacting: false,
+    guards: [],
+    picker: { state: 'closed' },
+    now: 1_010_000,
+    columns: 60,
+    quality: 400_000,
+    cacheEnd: null,
+  }
+  const noopActions = {
+    compact: () => undefined,
+    handoff: () => undefined,
+    guard: () => undefined,
+    toggleExpanded: () => undefined,
+    toggleStorage: () => undefined,
+    exact: () => undefined,
+    resume: () => undefined,
+    pick: () => undefined,
+    cycleAgent: () => undefined,
+    inspectAgent: () => undefined,
+    backToMain: () => undefined,
+  }
+
+  // 1. Zero-state: Agent defs rename present, Subagent runs and 'a: agents' absent
+  const zeroTerm = JSON.stringify(drawPane(ui, baseData, noopActions))
+  expect(zeroTerm).toContain('Agent defs')
+  expect(zeroTerm).not.toContain('Subagent runs')
+  expect(zeroTerm).not.toContain('"agents"')
+
+  const zeroWeb = JSON.stringify(drawWebPane(ui, { ...baseData, desktop: true, surface: 'desktop' }, noopActions))
+  expect(zeroWeb).toContain('Agent defs')
+  expect(zeroWeb).not.toContain('Subagent runs')
+
+  // 2. Active subagent in Main View on Terminal & Desktop, plus inline/widget/storage gating
+  const forkHot = makeAgent({
+    id: 'review-pay',
+    name: 'review-pay',
+    model: 'sonnet',
+    isFork: true,
+    baseTokens: 248_000,
+    tokens: 336_000,
+    window: 400_000,
+    samples: [260_000, 290_000, 336_000],
+  })
+  const mateNoMetrics = makeAgent({ id: 'pane-mate', name: 'pane-mate', kind: 'in_process_teammate', phase: 'idle', tokens: 0, model: undefined, window: undefined })
+  const withAgents: PaneData = { ...baseData, agents: [forkHot, mateNoMetrics] }
+
+  const termDrawn = JSON.stringify(drawPane(ui, { ...withAgents, placement: 'dock' }, noopActions))
+  expect(termDrawn).toContain('Subagent runs')
+  expect(termDrawn).toContain('review-pay')
+  expect(termDrawn).toContain('fork +88.0k')
+  expect(termDrawn).toContain('external pane · no metrics')
+  expect(termDrawn).toContain('agents')
+
+  const webDrawn = JSON.stringify(drawWebPane(ui, { ...withAgents, desktop: true, surface: 'desktop', placement: 'dock' }, noopActions))
+  expect(webDrawn).toContain('Subagent runs')
+  expect(webDrawn).toContain('Inspect')
+  expect(webDrawn).toContain('fork +88.0k')
+  expect(webDrawn).toContain('external pane · no metrics')
+
+  // Gating: inline collapsed shows 1-line summary; widget omits subagent rows; storage omits subagent rows
+  const inlineTerm = JSON.stringify(drawPane(ui, { ...withAgents, placement: 'inline', expanded: false }, noopActions))
+  expect(inlineTerm).toContain('Subagent runs: ')
+  expect(inlineTerm).toContain('1 active')
+  expect(inlineTerm).not.toContain('fork +88.0k')
+
+  const widgetWeb = JSON.stringify(drawWebPane(ui, { ...withAgents, desktop: true, surface: 'desktop', placement: 'widget' }, noopActions))
+  expect(widgetWeb).not.toContain('Subagent runs')
+
+  const storageTerm = JSON.stringify(drawPane(ui, { ...withAgents, storage: true }, noopActions))
+  expect(storageTerm).not.toContain('Subagent runs')
+
+  // Strip in Main mode: shows hot-agent pill ONLY when hotAgent (>=80%) or failed
+  const stripCool = JSON.stringify(
+    drawStrip(
+      ui,
+      {
+        snapshot: snapWithCustomAgents,
+        delta: 0,
+        compacting: false,
+        paneOpen: false,
+        quality: 400_000,
+        columns: 120,
+        surface: 'desktop',
+        isRunning: false,
+        now: 1_010_000,
+        agents: [makeAgent({ id: 'cool', tokens: 40_000, window: 200_000 })],
+      },
+      { details: () => undefined, compact: () => undefined },
+    ),
+  )
+  expect(stripCool).not.toContain('agent')
+
+  const stripHot = JSON.stringify(
+    drawStrip(
+      ui,
+      {
+        snapshot: snapWithCustomAgents,
+        delta: 0,
+        compacting: false,
+        paneOpen: false,
+        quality: 400_000,
+        columns: 120,
+        surface: 'desktop',
+        isRunning: false,
+        now: 1_010_000,
+        agents: [forkHot],
+      },
+      { details: () => undefined, compact: () => undefined },
+    ),
+  )
+  expect(stripHot).toContain('1 agent · 84% own')
+})
+
+test('Subagents 4: view.agentId auto-switches Pane & Strip, wrapUp safety, isolated guard & spill, and prompt/session lifecycle', async ($, on) => {
+  resetSpillState()
+  const storeMem = new Map<string, unknown>()
+  const views: ({ agentId?: string } | undefined)[] = []
+  const sent: { to: unknown; text: string }[] = []
+  const subMessages: Record<string, SessionMessage[]> = {
+    'ag-hot': [
+      { role: 'user', text: 'Inspect big log', toolUses: [] },
+      {
+        role: 'assistant',
+        text: '',
+        toolUses: [{ tool_use_id: 'sub-tu-1', tool: 'Read', input: { file_path: '/repo/huge-sub.log' }, text: 'z'.repeat(28_000) }],
+      },
+    ],
+  }
+  const agentListData = [
+    {
+      id: 'ag-hot',
+      description: 'Review payments',
+      type: 'Explore',
+      status: 'running' as const,
+      kind: 'local_agent' as const,
+      taskStatus: 'running' as const,
+      label: 'Reviewing payments',
+      startTime: 1_000_000,
+      cwd: '/tmp',
+      model: 'claude-haiku-4-5',
+      contextWindowSize: 200_000,
+      tokenCount: 168_000,
+      tokenSamples: [120_000, 140_000, 168_000],
+      hasRow: true,
+    },
+    {
+      id: 'ag-done',
+      description: 'Finished worker',
+      type: 'Explore',
+      status: 'completed' as const,
+      kind: 'local_agent' as const,
+      taskStatus: 'completed' as const,
+      label: 'Done',
+      startTime: 1_000_000,
+      cwd: '/tmp',
+      model: 'claude-haiku-4-5',
+      contextWindowSize: 200_000,
+      tokenCount: 50_000,
+      tokenSamples: [50_000],
+      hasRow: true,
+    },
+  ]
+
+  const panes: UiPane[] = []
+  const toasts: string[] = []
+  const clock = mock.clock(on, { now: 1_000_000 })
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: START.cwd }))
+  on('session.measure', (_$, e) => ({ changed: e.changed }))
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  on('turn.complete', (_$, e) => ({ text: e.answer, usage: e.usage }))
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.step', async function* (_$, e) {
+    const reply = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, model: 'claude-opus-5-5' }
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const, usage: reply }
+  })
+  on('command.register', () => ({ value: { command: 'side-context' } }))
+  on('session.usage', () => ({ value: usage }))
+  on('ui.toast', (_$, e) => {
+    toasts.push(e.text)
+    return { value: undefined }
+  })
+  on('ui.panes', () => ({ value: panes }))
+  on('ui.open', (_$, e) => {
+    if (!panes.some(p => p.id === e.id)) panes.push({ id: e.id, title: e.title ?? e.id, isShown: true, isFocused: false, isPlaced: true })
+    return { value: { isPlaced: true } }
+  })
+  on('ui.close', (_$, e) => {
+    const i = panes.findIndex(p => p.id === e.id)
+    if (i >= 0) panes.splice(i, 1)
+    return { value: undefined }
+  })
+  on('store.get', (_$, e) => ({ value: storeMem.get(e.key) }))
+  on('store.set', (_$, e) => {
+    storeMem.set(e.key, e.value)
+    return { value: undefined }
+  })
+  on('store.delete', (_$, e) => {
+    storeMem.delete(e.key)
+    return { value: undefined }
+  })
+  on('fs.exists', () => ({ value: true }))
+  on('fs.write', () => ({ value: undefined }))
+  on('tool.run', { tool: 'Bash' }, () => ({
+    result: { stdout: `${'line filler text\n'.repeat(8000)}`, stderr: '', interrupted: false },
+  }) as never)
+  on('agent.spawn', (_$, e) => ({ model: e.model ?? 'claude-haiku-4-5', agentId: e.name === 'done' ? 'ag-done' : 'ag-hot' }))
+  on('agent.list', () => ({ value: agentListData }))
+  on('agent.report', (_$, e) => ({ text: e.text }))
+  on('session.messages', (_$, e) => {
+    const id = (e as { agentId?: string } | undefined)?.agentId
+    return { value: id ? (subMessages[id] ?? []) : transcript }
+  })
+  on('ui.view', (_$, e) => {
+    views.push(e)
+    return { value: {} }
+  })
+  on('session.send', (_$, e) => {
+    sent.push({ to: e.to, text: e.text })
+    return { isDelivered: true }
+  })
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+  on('ui.render', { component: 'AbovePrompt' }, () => ({ type: 'Box', props: {}, children: [] }) as never)
+
+  await $.session.start({ ...START, surface: 'desktop' })
+  await clock.settle()
+
+  // Spawn ag-hot and ag-done, run a spill inside ag-hot
+  await $.agent.spawn({ prompt: 'Check payments', description: 'Review payments', subagentType: 'Explore', model: 'haiku', name: 'ag-hot', background: true, fork: false } as never)
+  await $.agent.spawn({ prompt: 'Quick check', description: 'Finished worker', subagentType: 'Explore', model: 'haiku', name: 'done', background: true, fork: false } as never)
+  await $.turn.complete({ answer: 'Done', turnId: 't-done', agentId: 'ag-done', reason: 'answer' } as never)
+  await $.agent.report({ agentId: 'ag-done', subagentType: 'Explore', status: 'completed', text: 'x'.repeat(800), provider: { plugin: 'engine', tier: 'core' } } as never)
+  await $.tool.run({ tool: 'Bash', command: 'dump', tool_use_id: 'sp-ag-1', agentId: 'ag-hot' } as never)
+  await clock.settle()
+
+  // Mount AbovePrompt first (as on desktop) so 5s active-only poller is enabled
+  const band = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'AbovePrompt',
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 4, bodyColumns: 120, scroll: { offset: 0, bodyRows: 4 }, view: { agentId: 'ag-hot' } } as never,
+  })
+  await clock.settle()
+
+  // 5s active-only poller reconciles window & samples from agent.list()
+  await clock.advance(5_100)
+  await clock.settle()
+
+  // Mounting Pane with view: { agentId: 'ag-hot' } auto-switches to Agent Focus View
+  const pane = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'Pane',
+    requestId: PANE,
+    props: { title: 'Context', isFocused: true, bodyColumns: 56, placement: 'dock', view: { agentId: 'ag-hot' } } as never,
+  })
+  await clock.settle()
+
+  const paneDrawn = JSON.stringify(await pane.drawn())
+  expect(paneDrawn).toContain('ag-hot')
+  expect(paneDrawn).toContain('84%')
+  expect(paneDrawn).toContain('own window')
+  expect(paneDrawn).toContain('200.0k')
+  expect(paneDrawn).toContain('Last 80s')
+  expect(paneDrawn).toContain('Other scopes')
+  expect(paneDrawn).toContain('huge-sub.log')
+  expect(paneDrawn).toContain('Firewall: 1 spilled')
+  // Hides Main-only buttons
+  expect(paneDrawn).not.toContain('"compact"')
+  expect(paneDrawn).not.toContain('"handoff"')
+  expect(paneDrawn).not.toContain('"exact"')
+
+  const stripDrawn = JSON.stringify(await band.drawn())
+  expect(stripDrawn).toContain('ag-hot')
+  expect(stripDrawn).toContain('84%')
+  expect(stripDrawn).toContain('Wrap up')
+  expect(stripDrawn).toContain('← Main')
+
+  // Guard action in Agent Focus View saves project-wide guard WITHOUT polluting Main's EaterIndex
+  await pane.press({ key: 'guard' })
+  await clock.settle()
+  const savedGuards = storeMem.get('guards:/tmp') as { key: string }[] | undefined
+  expect(savedGuards?.some(g => g.key === '/repo/huge-sub.log')).toBe(true)
+  await pane.unmount()
+
+  const mainPane = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'Pane',
+    requestId: PANE,
+    props: { title: 'Context', isFocused: false, bodyColumns: 56, placement: 'dock', view: {} } as never,
+  })
+  await clock.settle()
+  const mainDrawn = JSON.stringify(await mainPane.drawn())
+  expect(mainDrawn).not.toContain('huge-sub.log')
+  expect(mainDrawn).toContain('1 done')
+  await mainPane.unmount()
+
+  // Switch back to ag-hot, test Wrap up on active agent calls $.session.send once
+  const paneFocus2 = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'Pane',
+    requestId: PANE,
+    props: { title: 'Context', isFocused: true, bodyColumns: 56, placement: 'dock', view: { agentId: 'ag-hot' } } as never,
+  })
+  await clock.settle()
+  await paneFocus2.press({ key: 'wrapUp' })
+  await clock.settle()
+  expect(sent).toHaveLength(1)
+  expect(sent[0]?.to).toBe('ag-hot')
+
+  // Back to Main button calls $.ui.view({})
+  await paneFocus2.press({ key: 'back-main' })
+  await clock.settle()
+  expect(views.some(v => v && v.agentId === undefined)).toBe(true)
+  await paneFocus2.unmount()
+
+  // Wrap up is blocked on completed/failed agent (avoids accidental resume from disk!)
+  const sentBefore = sent.length
+  const donePane = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'Pane',
+    requestId: PANE,
+    props: { title: 'Context', isFocused: true, bodyColumns: 56, placement: 'dock', view: { agentId: 'ag-done' } } as never,
+  })
+  await clock.settle()
+  expect(JSON.stringify(await donePane.drawn())).not.toContain('"wrapUp"')
+  await donePane.unmount()
+
+  // Calling wrapUpAgent directly on completed/failed agent toasts 'Subagent already finished' without $.session.send
+  const directToasts: string[] = []
+  let directSendCalled = false
+  const fakeAgentsDeps = {
+    after: () => ({ cancel: () => undefined }),
+    getAgents: async () => [makeAgent({ id: 'ag-done', phase: 'completed' }), makeAgent({ id: 'ag-fail', phase: 'failed' })],
+    setAgents: async () => undefined,
+    getSelectedAgentId: async () => null,
+    setSelectedAgentId: async () => undefined,
+    setAgentGuardTargetIdx: async () => undefined,
+    setAgentExpanded: async () => undefined,
+  }
+  const fakeUiEngine = {
+    ui: { toast: (t: string) => directToasts.push(t) },
+    session: {
+      send: async () => {
+        directSendCalled = true
+        return { isDelivered: true }
+      },
+    },
+  } as never
+  expect(await wrapUpAgent(fakeUiEngine, 'ag-done', fakeAgentsDeps)).toBe(false)
+  expect(await wrapUpAgent(fakeUiEngine, 'ag-fail', fakeAgentsDeps)).toBe(false)
+  expect(directSendCalled).toBe(false)
+  expect(directToasts).toEqual(['Subagent already finished', 'Subagent already finished'])
+  expect(sent.length).toBe(sentBefore)
+
+  // prompt.submit retains finished subagents for the collapsible tray and resets fold to 'auto'
+  await $.prompt.submit({ text: 'next turn', wait: false, origin: { kind: 'user' } } as never)
+  await clock.settle()
+  const afterPromptPane = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'Pane',
+    requestId: PANE,
+    props: { title: 'Context', isFocused: false, bodyColumns: 56, placement: 'dock', view: {} } as never,
+  })
+  await clock.settle()
+  const afterPromptDrawn = JSON.stringify(await afterPromptPane.drawn())
+  expect(afterPromptDrawn).toContain('ag-hot')
+  expect(afterPromptDrawn).toContain('1 done')
+  await afterPromptPane.unmount()
+
+  // session.end(clear) resets all agent state
+  await $.session.end({ reason: 'clear', sessionId: 's1' } as never)
+  await clock.settle()
+  const afterClearPane = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'Pane',
+    requestId: PANE,
+    props: { title: 'Context', isFocused: false, bodyColumns: 56, placement: 'dock', view: {} } as never,
+  })
+  await clock.settle()
+  expect(JSON.stringify(await afterClearPane.drawn())).not.toContain('Subagent runs')
+  await afterClearPane.unmount()
+  expect(toasts.length).toBeGreaterThanOrEqual(0)
+
+  await band.unmount()
+  resetSpillState()
+})
+
+test('Subagents 5: guards.ts denied retry key scopes by agentId & spill.ts spillsForAgent isolates by agentId', async ($, on) => {
+  resetSpillState()
+  const storeMem = new Map<string, unknown>([
+    ['guards:/tmp', [{ tool: 'Read', key: '/repo/big.ts', label: 'big.ts', tokens: 12_000, at: 1_000_000, source: 'local' }]],
+  ])
+  const { clock } = engine(on, usage, () => transcript)
+  on('store.get', (_$, e) => ({ value: storeMem.get(e.key) }))
+  on('store.set', (_$, e) => {
+    storeMem.set(e.key, e.value)
+    return { value: undefined }
+  })
+  on('fs.stat', () => ({ value: { size: 48_000, kind: 'file', mtimeMs: 0, isLink: false } }))
+  on('fs.read', () => ({ value: 'x'.repeat(48_000) }))
+  on('fs.exists', () => ({ value: true }))
+  on('fs.write', () => ({ value: undefined }))
+  on('tool.call', { tool: 'Read' }, () => ({ result: { file: { content: 'ok' } } }) as never)
+
+  await $.session.start(START)
+  await clock.settle()
+
+  // Parallel subagents ag-1 and ag-2 each get their own 1-shot denial for Read /repo/big.ts
+  const d1 = (await $.tool.call({ tool: 'Read', file_path: '/repo/big.ts', agentId: 'ag-1' } as never)) as { deny?: string }
+  const d2 = (await $.tool.call({ tool: 'Read', file_path: '/repo/big.ts', agentId: 'ag-2' } as never)) as { deny?: string }
+  expect(d1.deny).toBeDefined()
+  expect(d2.deny).toBeDefined()
+
+  // Retries pass independently for each agent
+  const r1 = (await $.tool.call({ tool: 'Read', file_path: '/repo/big.ts', agentId: 'ag-1' } as never)) as { deny?: string }
+  const r2 = (await $.tool.call({ tool: 'Read', file_path: '/repo/big.ts', agentId: 'ag-2' } as never)) as { deny?: string }
+  expect(r1.deny).toBeUndefined()
+  expect(r2.deny).toBeUndefined()
+
+  // Spill records track agentId and spillsForAgent isolates per-agent totals
+  const fakeSpillEngine = {
+    clock: { now: async () => 1_000_000 },
+    env: { get: async () => undefined },
+    session: { cwd: async () => '/tmp', redact: async (t: string) => t },
+    fs: { exists: async () => true, write: async () => undefined },
+    process: { run: async () => ({ stdout: '', stderr: '', exitCode: 0, isStdoutTruncated: false, isStderrTruncated: false }) },
+    store: { get: async () => undefined, set: async () => undefined },
+    ui: { toast: () => undefined },
+  } as never
+  const bigOut = { result: { stdout: `${'line filler text\n'.repeat(8000)}`, stderr: '', interrupted: false } }
+  await maybeSpillResult(fakeSpillEngine, 'Bash', { tool_use_id: 'sp-1', tool: 'Bash', agentId: 'ag-1' }, bigOut, 20_000)
+  await maybeSpillResult(fakeSpillEngine, 'Bash', { tool_use_id: 'sp-2', tool: 'Bash', agentId: 'ag-2' }, bigOut, 20_000)
+  const s1 = spillsForAgent('ag-1')
+  const s2 = spillsForAgent('ag-2')
+  expect(s1.count).toBe(1)
+  expect(s1.savedTokens).toBeGreaterThan(0)
+  expect(s2.count).toBe(1)
+  expect(s2.savedTokens).toBeGreaterThan(0)
+  expect(spillsForAgent('ag-none')).toEqual({ count: 0, savedTokens: 0 })
+
+  resetSpillState()
+  expect(spillsForAgent('ag-1')).toEqual({ count: 0, savedTokens: 0 })
+})
+
+test('Subagents 6: collapsible finished-subagents tray above Plan usage (Desktop & Terminal)', async ($, on) => {
+  const panes: UiPane[] = []
+  const clock = mock.clock(on, { now: 1_000_000 })
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: START.cwd }))
+  on('session.measure', (_$, e) => ({ changed: e.changed }))
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  on('turn.complete', (_$, e) => ({ text: e.answer, usage: e.usage }))
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('command.register', () => ({ value: { command: 'side-context' } }))
+  on('session.usage', () => ({ value: usage }))
+  on('session.messages', () => ({ value: transcript }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.panes', () => ({ value: panes }))
+  on('ui.open', (_$, e) => {
+    if (!panes.some(p => p.id === e.id)) panes.push({ id: e.id, title: e.title ?? e.id, isShown: true, isFocused: false, isPlaced: true })
+    return { value: { isPlaced: true } }
+  })
+  on('ui.close', (_$, e) => {
+    const i = panes.findIndex(p => p.id === e.id)
+    if (i >= 0) panes.splice(i, 1)
+    return { value: undefined }
+  })
+  on('agent.report', (_$, e) => ({ text: e.text }))
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+  const ui = { Box: 'Box', Text: 'Text', Button: 'Button', Svg: 'Svg' } as unknown as Parameters<typeof drawPane>[0]
+  const snapWithLimits: Snapshot = {
+    ...toSnapshot(usage.context, 'summary', 1_000_000),
+    limits: [
+      { kind: 'five_hour', percent: 42 },
+      { kind: 'seven_day', percent: 61 },
+    ],
+  }
+  const done1 = makeAgent({
+    id: 'done-1',
+    name: 'audit-api',
+    type: 'Explore',
+    model: 'haiku',
+    phase: 'completed',
+    tokens: 48_000,
+    window: 200_000,
+    reportTokens: 6_200,
+    reportTo: 'main',
+    startedAt: 990_000,
+    endedAt: 1_000_000,
+  })
+  const base: PaneData = {
+    live: { snapshot: snapWithLimits, delta: 0, last: null, history: [], eaters: [], lastReply: null, warned: { cold: false, quality: false }, stats: { peak: 84_000, compactions: 0, colds: 0 }, scale: 1, exactAt: null, memo: { summaries: [] }, fresh: false, seed: null },
+    expanded: false,
+    storage: false,
+    compacting: false,
+    guards: [],
+    picker: { state: 'closed' },
+    now: 1_010_000,
+    columns: 56,
+    quality: 400_000,
+    cacheEnd: null,
+    agents: [done1],
+  }
+  const toggled: boolean[] = []
+  const actions = {
+    compact: () => undefined,
+    handoff: () => undefined,
+    guard: () => undefined,
+    toggleExpanded: () => undefined,
+    toggleStorage: () => undefined,
+    exact: () => undefined,
+    resume: () => undefined,
+    pick: () => undefined,
+    inspectAgent: () => undefined,
+    cycleAgent: () => undefined,
+    toggleSubagentsFold: (open: boolean) => toggled.push(open),
+  }
+
+  // Helper sanity
+  expect(isSubagentsTrayOpen('auto', 0)).toBe(false)
+  expect(isSubagentsTrayOpen('auto', 1)).toBe(true)
+  expect(isSubagentsTrayOpen('open', 0)).toBe(true)
+  expect(isSubagentsTrayOpen('closed', 2)).toBe(false)
+  expect(formatAgentContextTag({ tokens: 0, window: 200_000 })).toBeNull()
+  expect(formatAgentContextTag({ tokens: 36_000, window: 200_000 })).toBe('18% · 36.0k/200.0k')
+  expect(
+    formatAgentContextTag({ tokens: 336_000, window: 400_000, isFork: true, baseTokens: 248_000, phase: 'completed', reportTokens: 4_200 }),
+  ).toBe('84% · 336.0k/400.0k · fork +88.0k · →+4.2k')
+  expect(formatAgentContextTag({ tokens: 36_000 })).toBe('~36.0k')
+
+  // Desktop: default 'auto' with 0 active is collapsed directly above Plan usage
+  const deskCollapsed = JSON.stringify(drawWebPane(ui, { ...base, desktop: true, surface: 'desktop', subagentsFold: 'auto' }, actions))
+  expect(deskCollapsed).toContain('Subagent runs')
+  expect(deskCollapsed).toContain('1 done')
+  expect(deskCollapsed).toContain('Show')
+  expect(deskCollapsed).not.toContain('audit-api')
+  expect(deskCollapsed.indexOf('Subagent runs')).toBeGreaterThan(deskCollapsed.indexOf('Compact'))
+  expect(deskCollapsed.indexOf('Subagent runs')).toBeLessThan(deskCollapsed.indexOf('Plan'))
+
+  // Desktop: 'open' expands finished subagents with final tokens, return footprint, and Inspect button
+  const deskOpen = JSON.stringify(drawWebPane(ui, { ...base, desktop: true, surface: 'desktop', subagentsFold: 'open' }, actions))
+  expect(deskOpen).toContain('Hide')
+  expect(deskOpen).toContain('audit-api')
+  expect(deskOpen).toContain('48.0k/200.0k own')
+  expect(deskOpen).toContain('→ +6.2k to main')
+  expect(deskOpen).toContain('Inspect')
+  expect(deskOpen.indexOf('audit-api')).toBeLessThan(deskOpen.indexOf('Plan'))
+
+  // Terminal: default 'auto' collapsed shows compact bar with show toggle; 'open' renders card with finished rows
+  const termCollapsed = JSON.stringify(drawPane(ui, { ...base, placement: 'dock', subagentsFold: 'auto' }, actions))
+  expect(termCollapsed).toContain('Subagent runs: ')
+  expect(termCollapsed).toContain('1 done')
+  expect(termCollapsed).toContain('show')
+  expect(termCollapsed).not.toContain('audit-api')
+
+  const termOpen = JSON.stringify(drawPane(ui, { ...base, placement: 'dock', subagentsFold: 'open' }, actions))
+  expect(termOpen).toContain('audit-api')
+  expect(termOpen).toContain('48.0k/200.0k own')
+  expect(termOpen).toContain('→ +6.2k to main')
+  expect(termOpen).toContain('hide')
+
+  // Interactive cycle: active open -> manual hide -> complete + prompt.submit retains finished & resets to collapsed -> new spawn auto-reopens
+  const agentList: AgentInfo[] = []
+  on('agent.list', () => ({ value: agentList }))
+  let spawnSeq = 0
+  on('agent.spawn', () => ({ model: 'haiku', agentId: ++spawnSeq === 1 ? 'ag-live' : 'ag-live-2' }))
+  on('turn.step', async function* (_$, e) {
+    const id = (e as { agentId?: string }).agentId
+    return {
+      turnId: e.turnId,
+      index: e.index,
+      answer: '',
+      toolUses: [],
+      stopReason: 'end_turn',
+      usage: id ? { input_tokens: 20_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0, model: 'haiku' } : null,
+    } as never
+  })
+  on('ui.render', { component: 'AbovePrompt' }, () => ({ type: 'Box', props: {}, children: [] }) as never)
+  await $.session.start({ ...START, surface: 'desktop' })
+  await clock.settle()
+  const pane = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'Pane',
+    requestId: PANE,
+    props: { title: 'Context', isFocused: false, bodyColumns: 56, placement: 'dock', view: {} } as never,
+  })
+  await $.agent.spawn({ prompt: 'Run task 1', description: 'Task one', subagentType: 'Explore', model: 'haiku', name: 'first-ag', background: true, fork: false } as never)
+  await clock.settle()
+  for await (const _ of $.turn.step({ turnId: 't1', index: 0, model: 'haiku', messageCount: 1, agentId: 'ag-live' })) {
+    // pass
+  }
+  await clock.advance(350)
+  await clock.settle()
+  expect(JSON.stringify(await pane.drawn())).toContain('Hide')
+  await pane.press({ key: 'toggle-subagents' })
+  await clock.settle()
+  expect(JSON.stringify(await pane.drawn())).toContain('Show')
+
+  // Complete first-ag -> prompt.submit retains it in collapsed 'auto' mode
+  await $.agent.report({ agentId: 'ag-live', subagentType: 'Explore', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: 'Done report text here.' } as never)
+  await clock.advance(350)
+  await clock.settle()
+  await $.prompt.submit({ text: 'next turn', wait: false, origin: { kind: 'user' } } as never)
+  await clock.settle()
+  const collapsedAfter = JSON.stringify(await pane.drawn())
+  expect(collapsedAfter).toContain('Show')
+  expect(collapsedAfter).toContain('1 done')
+  expect(collapsedAfter).not.toContain('first-ag')
+
+  // User clicks Show to inspect finished subagent while idle
+  await pane.press({ key: 'toggle-subagents' })
+  await clock.settle()
+  const expandedAfter = JSON.stringify(await pane.drawn())
+  expect(expandedAfter).toContain('Hide')
+  expect(expandedAfter).toContain('first-ag')
+
+  // User manually hides tray, then a new subagent spawns -> auto-reopens!
+  await pane.press({ key: 'toggle-subagents' })
+  await clock.settle()
+  expect(JSON.stringify(await pane.drawn())).toContain('Show')
+  await $.agent.spawn({ prompt: 'Run task 2', description: 'Task two', subagentType: 'Explore', model: 'haiku', name: 'second-ag', background: true, fork: false } as never)
+  for await (const _ of $.turn.step({ turnId: 't2', index: 0, model: 'haiku', messageCount: 1, agentId: 'ag-live-2' })) {
+    // pass
+  }
+  await clock.advance(350)
+  await clock.settle()
+  expect(JSON.stringify(await pane.drawn())).toContain('Hide')
+  await pane.unmount()
+  expect(toggled).toEqual([])
+})
+
+test('Subagents 7: AgentRow, subagent Spinner, and Terminal docked AbovePrompt in subagent view', async ($, on) => {
+  const panes: UiPane[] = []
+  const clock = mock.clock(on, { now: 1_000_000 })
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: START.cwd }))
+  on('session.measure', (_$, e) => ({ changed: e.changed }))
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  on('turn.complete', (_$, e) => ({ text: e.answer, usage: e.usage }))
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('command.register', () => ({ value: { command: 'side-context' } }))
+  on('session.usage', () => ({ value: usage }))
+  on('session.messages', () => ({ value: transcript }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.panes', () => ({ value: panes }))
+  on('ui.open', (_$, e) => {
+    if (!panes.some(p => p.id === e.id)) panes.push({ id: e.id, title: e.title ?? e.id, isShown: true, isFocused: false, isPlaced: true })
+    return { value: { isPlaced: true } }
+  })
+  on('ui.close', (_$, e) => {
+    const i = panes.findIndex(p => p.id === e.id)
+    if (i >= 0) panes.splice(i, 1)
+    return { value: undefined }
+  })
+  const agentRowProps: { label: string; isHidden: boolean; body?: string }[] = []
+  const spinnerProps: { suffix: string }[] = []
+  on('agent.spawn', (_$, e) => ({ model: 'haiku', agentId: (e as { name?: string }).name === 'second' ? 'ag-2' : 'ag-row' }))
+  on('turn.step', async function* (_$, e) {
+    const id = (e as { agentId?: string }).agentId
+    const u =
+      id === 'ag-row'
+        ? { input_tokens: 30_000, cache_read_input_tokens: 6_000, cache_creation_input_tokens: 0, output_tokens: 0, model: 'haiku' }
+        : { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0, model: 'haiku' }
+    return { turnId: 't1', index: 0, answer: '', toolUses: [], stopReason: 'end_turn', usage: u } as never
+  })
+  on('ui.render', { component: 'AgentRow' }, (_$, e) => {
+    agentRowProps.push({ label: e.props.label, isHidden: e.props.isHidden, body: e.props.body })
+    return { type: 'Box', props: {}, children: [] } as never
+  })
+  on('ui.render', { component: 'Spinner' }, (_$, e) => {
+    spinnerProps.push({ suffix: e.props.suffix })
+    return { type: 'Box', props: {}, children: [] } as never
+  })
+  on('ui.render', { component: 'AbovePrompt' }, () => ({ type: 'Box', props: {}, children: [] }) as never)
+
+  await $.session.start({ ...START, surface: 'terminal' })
+  await clock.settle()
+  await $.agent.spawn({ prompt: 'Inspect', description: 'Row test', subagentType: 'Explore', model: 'haiku', name: 'row-ag', background: true, fork: false } as never)
+  for await (const _ of $.turn.step({ turnId: 't1', index: 0, model: 'haiku', messageCount: 1, agentId: 'ag-row' })) {
+    // pass
+  }
+  await clock.advance(350)
+  await clock.settle()
+
+  // AgentRow with metrics gets [18% · 36k/200k] prepended, idempotently, without touching body/isHidden
+  const rowActive = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'AgentRow',
+    requestId: 'ag-row',
+    props: {
+      id: 'ag-row',
+      description: 'Row test',
+      type: 'Explore',
+      status: 'running',
+      kind: 'local_agent',
+      taskStatus: 'running',
+      label: 'Scanning files',
+      startTime: 1_000_000,
+      cwd: '/tmp',
+      tokenCount: 36_000,
+      contextWindowSize: 200_000,
+      tokenSamples: [10_000, 36_000],
+      hasRow: true,
+      rowIds: ['ag-row'],
+      isHidden: false,
+    } as never,
+  })
+  await rowActive.unmount()
+  expect(agentRowProps[0]).toEqual({ label: '[18% · 36.0k/200.0k] Scanning files', isHidden: false, body: undefined })
+
+  // Idempotent when label already starts with the tag
+  const rowAgain = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'AgentRow',
+    requestId: 'ag-row',
+    props: {
+      id: 'ag-row',
+      description: 'Row test',
+      type: 'Explore',
+      status: 'running',
+      kind: 'local_agent',
+      taskStatus: 'running',
+      label: '[18% · 36.0k/200.0k] Scanning files',
+      startTime: 1_000_000,
+      cwd: '/tmp',
+      tokenCount: 36_000,
+      contextWindowSize: 200_000,
+      tokenSamples: [10_000, 36_000],
+      hasRow: true,
+      rowIds: ['ag-row'],
+      isHidden: false,
+    } as never,
+  })
+  await rowAgain.unmount()
+  expect(agentRowProps[1]?.label).toBe('[18% · 36.0k/200.0k] Scanning files')
+
+  // External-pane / 0-token teammate is untouched
+  const rowEmpty = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'AgentRow',
+    requestId: 'ext-mate',
+    props: {
+      id: 'ext-mate',
+      description: 'External teammate',
+      type: 'teammate',
+      status: 'idle',
+      kind: 'in_process_teammate',
+      taskStatus: 'running',
+      label: 'Waiting in pane',
+      startTime: 1_000_000,
+      cwd: '/tmp',
+      tokenCount: 0,
+      tokenSamples: [],
+      hasRow: true,
+      rowIds: ['ext-mate'],
+      isHidden: false,
+    } as never,
+  })
+  await rowEmpty.unmount()
+  expect(agentRowProps[2]?.label).toBe('Waiting in pane')
+
+  // Spinner for tracked subagent appends context suffix; Main spinner stays untouched
+  const subSpin = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'Spinner',
+    requestId: 'ag-row',
+    props: { word: 'Working', message: null, suffix: '…', mode: 'thinking' } as never,
+  })
+  await subSpin.unmount()
+  expect(spinnerProps[0]?.suffix).toBe('… · ~36.0k')
+
+  const mainSpin = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'Spinner',
+    requestId: 'main-spinner',
+    props: { word: 'Thinking', message: null, suffix: '…', mode: 'thinking' } as never,
+  })
+  await mainSpin.unmount()
+  expect(spinnerProps[1]?.suffix).toBe('…')
+
+  // Terminal with docked Pane open: Main AbovePrompt stays hidden, subagent view AbovePrompt renders!
+  const mainBand = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'terminal',
+    component: 'AbovePrompt',
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 4, bodyColumns: 100, scroll: { bodyRows: 4, contentRows: 1, offset: 0 }, view: {} } as never,
+  })
+  await clock.settle()
+  expect(JSON.stringify(await mainBand.drawn())).not.toContain('Healthy')
+  await mainBand.unmount()
+
+  const subBand = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'terminal',
+    component: 'AbovePrompt',
+    props: { hasSurvey: false, isCollapsed: false, isWorking: true, maxRows: 4, bodyColumns: 100, scroll: { bodyRows: 4, contentRows: 1, offset: 0 }, view: { agentId: 'ag-row' } } as never,
+  })
+  await clock.settle()
+  const subBandDrawn = JSON.stringify(await subBand.drawn())
+  expect(subBandDrawn).toContain('row-ag')
+  expect(subBandDrawn).toContain('"label":"main"')
+  expect(subBandDrawn).toContain('36.0k used')
+  await subBand.unmount()
 })

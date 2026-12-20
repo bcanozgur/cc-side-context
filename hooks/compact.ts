@@ -80,10 +80,18 @@ const windowPercent = (tokens: number, window: number) => (window > 0 ? Math.rou
 // means the breakdown still reflects the old conversation. A rewind keeps real
 // apiUsage from the earlier turn, so non-null apiUsage is valid there once
 // totalTokens has dropped.
+export type CompactSeenKey = 'compactSeen' | 'postSeen' | 'startSeen' | 'cmdSeen' | 'appendSeen' | 'boundarySeen' | 'stepSeen'
+
 export const isStaleBreakdown = (b: SessionContextUsage['breakdown'], compacted: NonNullable<Live['compacted']>): boolean => {
   if (!b) return true
   if (compacted.kind === 'compact' && b.apiUsage !== null) return true
-  if (compacted.before !== undefined && compacted.after !== undefined && compacted.after < compacted.before && b.totalTokens >= compacted.before * 0.9) return true
+  if (
+    compacted.before !== undefined &&
+    (compacted.after === undefined || compacted.after < compacted.before) &&
+    b.totalTokens >= compacted.before * 0.9
+  ) {
+    return true
+  }
   return false
 }
 
@@ -153,27 +161,46 @@ export async function settle(
 export async function recordCompaction(
   $: EngineInterface,
   opts: {
-    seenKey: 'compactSeen' | 'postSeen' | 'startSeen'
+    seenKey: CompactSeenKey
     id?: number | null
     before?: number
     after?: number
     preferAfter?: boolean
+    exactAfter?: boolean
+    markMetric?: boolean
     scheduleRemeasure?: boolean
   },
   deps: CompactDeps,
-) {
+): Promise<{ isNew: boolean; alreadyMetricBumped: boolean }> {
   deps.seq.isRunning = false
   deps.seq.fillSeq++
+  const now = await $.clock.now().catch(() => 0)
+  let isNew = false
+  let alreadyMetricBumped = false
   await deps.patch(l => {
     const c = l.compacted
+    const baseBefore = c ? (c.before ?? opts.before) : (opts.before ?? l.snapshot?.tokens)
+    const usableAfter =
+      opts.after !== undefined && (opts.exactAfter || baseBefore === undefined || opts.after < baseBefore * 0.9) ? opts.after : undefined
     const sameActive = opts.id !== undefined && opts.id !== null && c?.id === opts.id
     const sameFinished = (opts.id === undefined || opts.id === null) && c?.kind === 'compact' && !c[opts.seenKey]
-    if (c && (sameActive || sameFinished)) {
+    const sameCompanionAppend =
+      (opts.id === undefined || opts.id === null) &&
+      opts.seenKey === 'appendSeen' &&
+      c?.kind === 'compact' &&
+      c.appendSeen === true &&
+      c.at !== undefined &&
+      now > 0 &&
+      now - c.at < 5_000
+    if (c && (sameActive || sameFinished || sameCompanionAppend)) {
+      isNew = false
+      alreadyMetricBumped = Boolean(c.metricBumped)
       const needsCount = !c.counted
-      const nextAfter = opts.after !== undefined && (opts.preferAfter || c.after === undefined) ? opts.after : c.after
+      const prevAfterStale = c.after !== undefined && baseBefore !== undefined && c.after >= baseBefore * 0.9
+      const nextAfter =
+        usableAfter !== undefined && (opts.preferAfter || c.after === undefined || prevAfterStale) ? usableAfter : c.after
       const applyAfter = nextAfter !== undefined && nextAfter !== c.after
       const prevHadAfter = c.after !== undefined
-      const baseBefore = opts.before ?? c.before
       return {
         ...(needsCount ? { stats: { ...l.stats, compactions: l.stats.compactions + 1 } } : {}),
         compacted: {
@@ -182,20 +209,29 @@ export async function recordCompaction(
           ...(nextAfter !== undefined ? { after: nextAfter } : {}),
           counted: true,
           [opts.seenKey]: true,
+          metricBumped: Boolean(c.metricBumped || opts.markMetric),
+          at: c.at ?? (now || undefined),
+          ...(applyAfter ? { retries: 0 } : {}),
         },
         ...(applyAfter
           ? {
               snapshot: l.snapshot === null ? null : compactedSnapshot(l.snapshot, nextAfter),
               delta: baseBefore === undefined ? 0 : nextAfter - baseBefore,
               last: nextAfter,
-              history: (prevHadAfter && l.history.length > 0 ? [...l.history.slice(0, -1), nextAfter] : [...l.history, nextAfter]).slice(-HISTORY),
+              history: (
+                prevHadAfter && l.history.length > 0 && l.history[l.history.length - 1] === c.after
+                  ? [...l.history.slice(0, -1), nextAfter]
+                  : [...l.history, nextAfter]
+              ).slice(-HISTORY),
               warned: { ...l.warned, quality: false, cold: false },
             }
           : {}),
       }
     }
-    const before = opts.before ?? l.snapshot?.tokens
-    const after = opts.after
+    isNew = true
+    alreadyMetricBumped = false
+    const before = baseBefore
+    const after = usableAfter
     return {
       stats: { ...l.stats, compactions: l.stats.compactions + 1 },
       compacted: {
@@ -205,6 +241,9 @@ export async function recordCompaction(
         ...(after !== undefined ? { after } : {}),
         counted: true,
         [opts.seenKey]: true,
+        metricBumped: Boolean(opts.markMetric),
+        at: now || undefined,
+        retries: 0,
       },
       lastReply: null,
       promptCache: undefined,
@@ -221,6 +260,7 @@ export async function recordCompaction(
     }
   })
   if (opts.scheduleRemeasure !== false) $.clock.after(500, () => deps.remeasure())
+  return { isNew, alreadyMetricBumped }
 }
 
 // The line an auto-compaction leaves: where it ran, on which window, and to
@@ -285,7 +325,19 @@ export async function compact($: EngineInterface, deps: CompactDeps) {
       const l = await deps.getLive()
       const before = result.tokensBefore ?? l.snapshot?.tokens
       const after = afterOf(result.tokensAfter, result.messages, l)
-      await recordCompaction($, { seenKey: 'compactSeen', id: startedId, before, after, preferAfter: true }, deps)
+      await recordCompaction(
+        $,
+        {
+          seenKey: 'compactSeen',
+          id: startedId,
+          before,
+          after,
+          preferAfter: true,
+          exactAfter: result.tokensAfter !== undefined,
+          markMetric: true,
+        },
+        deps,
+      )
       await remember($, messages, result.messages, deps)
       await bumpMetric($, 'compactionsManual')
       $.ui.toast(before !== undefined && after !== undefined ? `Compacted ${fmt(before)} → ${fmt(after)}; decisions and changed files kept` : 'Compacted')

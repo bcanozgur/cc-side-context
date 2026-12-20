@@ -15,7 +15,7 @@ import {
 } from './analysis'
 import { cacheEndOf, cacheOf, checkCacheAlarmOnTick, readPin } from './cache'
 import { redactSafe } from './caps'
-import { type CompactSeq, compactedSnapshot, isStaleBreakdown, memoOf, setupIn, wholeOf } from './compact'
+import { type CompactSeq, HISTORY, compactedSnapshot, isStaleBreakdown, isStaleFill, memoOf, setupIn, wholeOf } from './compact'
 import { readMetrics } from './metrics'
 import { glyphOf, scaled, top, TITLE } from './pane'
 
@@ -181,6 +181,16 @@ export async function refresh($: EngineInterface, deps: SessionDeps, detail: Sna
   const context = seeded !== undefined ? { ...usage.context, tokens: seeded, percent: undefined } : usage.context
   let next: Snapshot
   const freshAfterCompact = compacted !== undefined && !isStaleBreakdown(b, compacted)
+  const unhookedCompact =
+    compacted === undefined &&
+    b !== undefined &&
+    b.apiUsage === null &&
+    prev !== null &&
+    prev.tokens > 0 &&
+    prev.counted > 0 &&
+    b.totalTokens > 0 &&
+    b.totalTokens < prev.counted * 0.75 &&
+    b.totalTokens < prev.tokens * 0.75
   if (compacted) {
     // Until the first response of the compacted window arrives, any reported
     // context.tokens belongs to the pre-compact window: ignore it.
@@ -192,28 +202,62 @@ export async function refresh($: EngineInterface, deps: SessionDeps, detail: Sna
       const fallback = compacted.after ?? prev?.tokens
       next = base && fallback !== undefined ? compactedSnapshot(base, wholeOf(fallback, setup)) : toSnapshot(unmeasured, detail, now, usage)
     }
+  } else if (unhookedCompact) {
+    next = toSnapshot({ ...usage.context, tokens: undefined, percent: undefined }, detail, now, usage)
   } else {
     next = toSnapshot(context, detail, now, usage)
   }
+  const scheduleRetry = compacted !== undefined && !freshAfterCompact && (compacted.retries ?? 0) < 2
   const scale = detail === 'full' ? scaleOf(next) : undefined
   if (gen !== generation || fill !== seq.fillSeq) return
-  await deps.patch(l => ({
-    ...(l.cacheStale ? {} : cacheOf(usage)),
-    // A seed made whole replaces itself where the figures took it as it was
-    ...(seeded !== undefined && seed !== null && seeded !== seed
-      ? {
-          seed: seeded,
-          last: l.last === seed ? seeded : l.last,
-          history: l.history[l.history.length - 1] === seed ? [...l.history.slice(0, -1), seeded] : l.history,
-        }
-      : {}),
-    ...(l.compacted && freshAfterCompact ? { compacted: { ...l.compacted, after: next.tokens } } : {}),
-    snapshot: next,
-    stats: { ...l.stats, peak: Math.max(l.stats.peak, next.tokens) },
-    // The trend starts from the first reading, not from the first turn after it
-    history: l.history.length === 0 && next.tokens > 0 ? [next.tokens] : l.history,
-    ...(detail === 'full' ? { exactAt: now, ...(scale !== undefined ? { scale } : {}) } : {}),
-  }))
+  await deps.patch(l => {
+    const compactPatch: Partial<Live> =
+      l.compacted && freshAfterCompact
+        ? {
+            compacted: { ...l.compacted, after: next.tokens, retries: 0 },
+            last: next.tokens,
+            delta: l.compacted.before !== undefined ? next.tokens - l.compacted.before : 0,
+            warned: { ...l.warned, quality: false },
+            history: (
+              l.compacted.after !== undefined && l.history.length > 0 && l.history[l.history.length - 1] === l.compacted.after
+                ? [...l.history.slice(0, -1), next.tokens]
+                : [...l.history, next.tokens]
+            ).slice(-HISTORY),
+          }
+        : l.compacted && scheduleRetry
+          ? { compacted: { ...l.compacted, retries: (l.compacted.retries ?? 0) + 1 } }
+          : !l.compacted && unhookedCompact && prev !== null
+            ? {
+                compacted: { kind: 'compact' as const, before: prev.tokens, after: next.tokens, counted: true, at: now, retries: 0 },
+                lastReply: null,
+                promptCache: undefined,
+                cacheStale: true,
+                last: next.tokens,
+                delta: next.tokens - prev.tokens,
+                history: [...l.history, next.tokens].slice(-HISTORY),
+                warned: { ...l.warned, quality: false, cold: false },
+              }
+            : {
+                // The trend starts from the first reading, not from the first turn after it
+                history: l.history.length === 0 && next.tokens > 0 ? [next.tokens] : l.history,
+              }
+    return {
+      ...(l.cacheStale || unhookedCompact ? {} : cacheOf(usage)),
+      // A seed made whole replaces itself where the figures took it as it was
+      ...(seeded !== undefined && seed !== null && seeded !== seed
+        ? {
+            seed: seeded,
+            last: l.last === seed ? seeded : l.last,
+            history: l.history[l.history.length - 1] === seed ? [...l.history.slice(0, -1), seeded] : l.history,
+          }
+        : {}),
+      snapshot: next,
+      stats: { ...l.stats, peak: Math.max(l.stats.peak, next.tokens) },
+      ...compactPatch,
+      ...(detail === 'full' ? { exactAt: now, ...(scale !== undefined ? { scale } : {}) } : {}),
+    }
+  })
+  if (scheduleRetry) $.clock.after(1_500, () => remeasure($, deps))
 }
 
 // The tool results still in the conversation, biggest first
@@ -294,9 +338,35 @@ export async function readSoon($: EngineInterface, deps: SessionDeps, eaters = t
 export async function stepped($: EngineInterface, deps: SessionDeps) {
   const usage = await $.session.usage()
   const at = await $.clock.now()
-  seq.fillSeq++
+  const prev = await deps.getLive()
+  const tokens = usage.context.tokens
+  const stale = tokens !== undefined && prev.compacted !== undefined && isStaleFill(tokens, prev.compacted)
+  if (tokens !== undefined && !stale) seq.fillSeq++
   // Each request rewrites the cache, so a long turn never lets it go cold
-  await deps.patch(l => ({ ...filled(l, usage.context), ...cacheOf(usage), cacheStale: undefined, lastReply: at, warned: { ...l.warned, cold: false } }))
+  await deps.patch(l => {
+    const stillStale = tokens !== undefined && l.compacted !== undefined && isStaleFill(tokens, l.compacted)
+    if (stillStale) return {}
+    if (tokens === undefined) {
+      if (l.cacheStale || l.compacted) return {}
+      return { ...cacheOf(usage), lastReply: at, warned: { ...l.warned, cold: false } }
+    }
+    const prevAfter = l.compacted?.after
+    const reconciledHistory =
+      l.compacted !== undefined
+        ? (prevAfter !== undefined && l.history.length > 0 && l.history[l.history.length - 1] === prevAfter
+            ? [...l.history.slice(0, -1), tokens]
+            : [...l.history, tokens]
+          ).slice(-HISTORY)
+        : l.history
+    return {
+      ...filled(l, usage.context),
+      ...cacheOf(usage),
+      cacheStale: undefined,
+      lastReply: at,
+      warned: { ...l.warned, cold: false },
+      ...(l.compacted !== undefined ? { history: reconciledHistory } : {}),
+    }
+  })
   // The grid keeps /context's own count, recounted at most once a minute
   const open = await isOpen($)
   if (open && !(await deps.getStorage())) await readSoon($, deps)
@@ -498,6 +568,7 @@ export async function onTick($: EngineInterface, options: PluginOptions, deps: S
     else if (stripShown) void readSoon($, deps, false)
     return
   }
+  if (l.compacted !== undefined && l.compacted.after === undefined && (open || stripShown)) remeasure($, deps)
   const at = l.lastReply
   if (at === null || snap.tokens < COLD_FLOOR) return
   const end = cacheEndOf(l, options)

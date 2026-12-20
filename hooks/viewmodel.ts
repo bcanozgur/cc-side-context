@@ -1,6 +1,6 @@
 import type { Color } from 'claude-code'
 
-import type { Eater, Guard, HandoffConfirm, Live, Picker, Row, Snapshot } from '../types'
+import type { AgentPhase, Eater, Guard, HandoffConfirm, Live, Picker, Row, Snapshot, Subagent, SubagentsFold } from '../types'
 import { GUARD_FLOOR, fmt, guardOf, isGuarded } from './analysis'
 
 // What each /context row is called, the size past which it is unusually
@@ -12,7 +12,7 @@ const RULES: Rule[] = [
   { test: /^system tools/i, label: 'Built-in tools', limit: 40_000, fix: 'Many tool schemas loaded up front' },
   { test: /^mcp tools/i, label: 'MCP tools', limit: 10_000, fix: 'Disable unused servers in /mcp' },
   { test: /^mcp server instructions/i, label: 'MCP instructions', limit: 3_000, fix: 'An MCP server sends long instructions' },
-  { test: /^custom agents/i, label: 'Subagents', limit: 3_000, fix: 'Shorten agent descriptions' },
+  { test: /^custom agents/i, label: 'Agent defs', limit: 3_000, fix: 'Shorten agent descriptions' },
   { test: /^memory files/i, label: 'Memory (CLAUDE.md, rules)', limit: 8_000, fix: 'Trim large CLAUDE.md / rules files' },
   { test: /^skills/i, label: 'Skills', limit: 8_000, fix: 'Disable unused plugins in /plugin' },
   { test: /^slash commands/i, label: 'Slash commands', limit: 3_000 },
@@ -53,6 +53,20 @@ export type PaneData = {
   savedTokens?: number
   // Pending inline confirmation to rotate into a fresh session after handoff
   handoffConfirm?: HandoffConfirm | null
+  // Retained subagents & teammates tracked in the session
+  agents?: readonly Subagent[]
+  // Currently focused subagent id (effective focus = selectedAgentId ?? view.agentId)
+  focusedAgentId?: string | null
+  // Where the surface seated the pane (for inline / widget compact gating)
+  placement?: 'dock' | 'inline' | 'widget' | 'full'
+  // Which unguarded eater row the Agent Focus View targets with ▸
+  agentGuardTargetIdx?: number
+  // Whether Agent Focus View shows expanded details
+  agentExpanded?: boolean
+  // Spill firewall counts scoped to the focused subagent
+  agentSpills?: { count: number; savedTokens: number }
+  // Fold state for the Subagent runs foot tray
+  subagentsFold?: SubagentsFold
 }
 
 // Where the pane starts to worry: auto-compact, or sooner the quality budget,
@@ -337,8 +351,385 @@ export const deriveTurnZeroAudit = (snap: Snapshot | null, fresh: boolean | null
   return { setupTokens, topName: top.name, topTokens: top.tokens, label: labelOf(top.name) }
 }
 
-export type NextPress = 'compact' | 'guard' | 'handoff' | 'resume' | 'exact'
+export type NextPress = 'compact' | 'guard' | 'handoff' | 'resume' | 'exact' | 'inspectHotAgent' | 'wrapUp' | 'back'
 export type NextStep = { text: string; detail?: string; color?: Color; press?: NextPress }
+
+export type SubagentRowView = {
+  id: string
+  name: string
+  description: string
+  type: string
+  kind: Subagent['kind']
+  phase: AgentPhase
+  label: string
+  model?: string
+  tokens: number
+  window?: number
+  pct: number | null
+  overWindow: boolean
+  pressureColor: Color
+  forkDelta?: number
+  noMetrics: boolean
+  depth: 0 | 1
+  parentId?: string
+  cacheEnd?: number | null
+  startedAt: number
+  lastAt?: number
+  endedAt?: number
+  wrappedUp?: boolean
+  reportTokens?: number
+  reportTo?: string
+}
+
+export type SubagentsView = {
+  items: SubagentRowView[]
+  completedItems: SubagentRowView[]
+  hiddenCount: number
+  hiddenPeakPct: number | null
+  completedCount: number
+  failedCount: number
+  finishedCount: number
+  returnedToMainTokens: number
+  activeCount: number
+  peakPct: number | null
+  hotAgent: SubagentRowView | undefined
+  hasFailed: boolean
+  isEmpty: boolean
+}
+
+export const isSubagentsTrayOpen = (fold: SubagentsFold | undefined, activeCount: number): boolean =>
+  fold === 'open' ? true : fold === 'closed' ? false : activeCount > 0
+
+export const formatAgentContextTag = (input: {
+  tokens: number
+  window?: number
+  isFork?: boolean
+  baseTokens?: number
+  phase?: AgentPhase
+  reportTokens?: number
+}): string | null => {
+  if (input.tokens <= 0) return null
+  const parts: string[] = []
+  if (input.window && input.window > 0) {
+    const pct = Math.min(100, Math.round((input.tokens / input.window) * 100))
+    parts.push(`${pct}% · ${fmt(input.tokens)}/${fmt(input.window)}`)
+  } else {
+    parts.push(`~${fmt(input.tokens)}`)
+  }
+  const forkDelta = input.isFork && input.baseTokens !== undefined ? Math.max(0, input.tokens - input.baseTokens) : undefined
+  if (forkDelta !== undefined && forkDelta > 0) parts.push(`fork +${fmt(forkDelta)}`)
+  if (input.phase === 'completed' && input.reportTokens !== undefined && input.reportTokens > 0) {
+    parts.push(`→+${fmt(input.reportTokens)}`)
+  }
+  return parts.join(' · ')
+}
+
+const isActiveAgentPhase = (phase: AgentPhase): boolean => phase === 'running' || phase === 'waiting' || phase === 'pending'
+
+const subagentRowOf = (a: Subagent): SubagentRowView => {
+  const noMetrics = a.kind === 'in_process_teammate' && !a.model && !a.window && a.tokens === 0
+  const pct = !noMetrics && a.window && a.window > 0 ? Math.min(100, Math.round((a.tokens / a.window) * 100)) : null
+  const overWindow = !noMetrics && Boolean(a.window && a.window > 0 && a.tokens > a.window)
+  const pressureColor: Color =
+    a.phase === 'failed' || a.phase === 'killed'
+      ? 'error'
+      : pct !== null && pct >= 80
+        ? 'error'
+        : pct !== null && pct >= 50
+          ? 'warning'
+          : a.phase === 'completed' || a.phase === 'idle'
+            ? 'subtle'
+            : 'success'
+  const forkDelta = a.isFork && a.baseTokens !== undefined ? Math.max(0, a.tokens - a.baseTokens) : undefined
+  return {
+    id: a.id,
+    name: a.name,
+    description: a.description,
+    type: a.type,
+    kind: a.kind,
+    phase: a.phase,
+    label: a.label,
+    model: a.model,
+    tokens: a.tokens,
+    window: a.window,
+    pct,
+    overWindow,
+    pressureColor,
+    forkDelta,
+    noMetrics,
+    depth: 0,
+    parentId: a.parentId,
+    cacheEnd: a.cacheEnd,
+    startedAt: a.startedAt,
+    lastAt: a.lastAt,
+    endedAt: a.endedAt,
+    wrappedUp: a.wrappedUp,
+    reportTokens: a.reportTokens,
+    reportTo: a.reportTo,
+  }
+}
+
+const sortBucketOf = (r: SubagentRowView): number => {
+  if (isActiveAgentPhase(r.phase)) return r.pct !== null && r.pct >= 70 ? 0 : 1
+  if (r.phase === 'failed' || r.phase === 'killed') return 2
+  return 3
+}
+
+export const deriveSubagentsView = (agents: readonly Subagent[], now: number, expanded: boolean): SubagentsView => {
+  const completedRaw = agents.filter(a => a.phase === 'completed')
+  const nonCompletedRaw = agents.filter(a => {
+    if (a.phase === 'completed') return false
+    // Dwell + materiality gate: hide active local subagents until 5s or tokens arrive
+    if (isActiveAgentPhase(a.phase) && a.kind !== 'in_process_teammate' && a.tokens === 0 && now - a.startedAt < 5_000) {
+      return false
+    }
+    return true
+  })
+
+  const sorted = nonCompletedRaw.map(subagentRowOf).sort((a, b) => {
+    const ba = sortBucketOf(a)
+    const bb = sortBucketOf(b)
+    if (ba !== bb) return ba - bb
+    const pa = a.pct ?? -1
+    const pb = b.pct ?? -1
+    if (pb !== pa) return pb - pa
+    if (ba === 2) {
+      const ea = a.endedAt ?? a.lastAt ?? 0
+      const eb = b.endedAt ?? b.lastAt ?? 0
+      if (eb !== ea) return eb - ea
+    }
+    if (b.tokens !== a.tokens) return b.tokens - a.tokens
+    if (a.startedAt !== b.startedAt) return a.startedAt - b.startedAt
+    return a.id.localeCompare(b.id)
+  })
+
+  const cap = expanded ? 8 : 3
+  const shownRaw = sorted.slice(0, cap)
+  const overflow = sorted.slice(cap)
+  const hiddenPcts = overflow.map(r => r.pct).filter((p): p is number => p !== null)
+  const hiddenPeakPct = hiddenPcts.length > 0 ? Math.max(...hiddenPcts) : null
+
+  const shownMap = new Map(shownRaw.map((r, i) => [r.id, { r, i }]))
+  const childrenOf = new Map<string, SubagentRowView[]>()
+  const roots: SubagentRowView[] = []
+  for (const r of shownRaw) {
+    let topAncestor: SubagentRowView | undefined
+    let cur = r
+    const seen = new Set<string>([r.id])
+    while (cur.parentId) {
+      if (seen.has(cur.parentId)) break
+      seen.add(cur.parentId)
+      const p = shownMap.get(cur.parentId)
+      if (!p || p.i >= shownMap.get(cur.id)!.i) break
+      topAncestor = p.r
+      cur = p.r
+    }
+    if (topAncestor) {
+      const kids = childrenOf.get(topAncestor.id) ?? []
+      kids.push({ ...r, depth: 1 })
+      childrenOf.set(topAncestor.id, kids)
+    } else {
+      roots.push({ ...r, depth: 0 })
+    }
+  }
+  const items: SubagentRowView[] = []
+  for (const root of roots) {
+    items.push(root)
+    const kids = childrenOf.get(root.id)
+    if (kids) items.push(...kids)
+  }
+
+  const activeRows = sorted.filter(r => isActiveAgentPhase(r.phase))
+  const activePcts = activeRows.map(r => r.pct).filter((p): p is number => p !== null)
+  const peakPct = activePcts.length > 0 ? Math.max(...activePcts) : null
+  const hotAgent = activeRows.find(r => r.pct !== null && r.pct >= 80)
+  const hasFailed = agents.some(a => a.phase === 'failed')
+  const failedCount = agents.filter(a => a.phase === 'failed' || a.phase === 'killed').length
+  const completedCount = completedRaw.length
+  const finishedCount = completedCount + failedCount
+  const returnedToMainTokens = completedRaw.reduce(
+    (sum, a) => sum + (a.reportTo === undefined || a.reportTo === 'main' ? (a.reportTokens ?? 0) : 0),
+    0,
+  )
+  const completedItems = [...completedRaw]
+    .sort((a, b) => (b.endedAt ?? b.lastAt ?? b.startedAt) - (a.endedAt ?? a.lastAt ?? a.startedAt))
+    .map(subagentRowOf)
+
+  return {
+    items,
+    completedItems,
+    hiddenCount: overflow.length,
+    hiddenPeakPct,
+    completedCount,
+    failedCount,
+    finishedCount,
+    returnedToMainTokens,
+    activeCount: activeRows.length,
+    peakPct,
+    hotAgent,
+    hasFailed,
+    isEmpty: sorted.length === 0 && completedCount === 0,
+  }
+}
+
+export type AgentFocusView = {
+  agent: Subagent
+  pct: number | null
+  overWindow: boolean
+  room: number | null
+  status: { color: Color; text: string }
+  forkDelta: number | undefined
+  inheritedTokens: number
+  ownWorkTokens: number
+  noMetrics: boolean
+  samples: number[]
+  ratePerMin: number
+  rateText: string
+  cacheLeft: number | null
+  isCold: boolean
+  canWrapUp: boolean
+  allEaters: Eater[]
+  eaten: Eater[]
+  guardTarget: Guard | undefined
+  unguardedCount: number
+  canGuard: boolean
+  nextStep: NextStep | undefined
+}
+
+export const deriveAgentFocusView = (agent: Subagent, d: PaneData, mode?: 'web' | 'terminal'): AgentFocusView => {
+  const isWeb = mode ? mode === 'web' : d.desktop === true || (d.surface !== undefined && d.surface !== 'terminal')
+  const noMetrics = agent.kind === 'in_process_teammate' && !agent.model && !agent.window && agent.tokens === 0
+  const pct = !noMetrics && agent.window && agent.window > 0 ? Math.min(100, Math.round((agent.tokens / agent.window) * 100)) : null
+  const overWindow = !noMetrics && Boolean(agent.window && agent.window > 0 && agent.tokens > agent.window)
+  const room = !noMetrics && agent.window && agent.window > 0 ? agent.window - agent.tokens : null
+  const status: { color: Color; text: string } =
+    agent.phase === 'failed'
+      ? { color: 'error', text: 'Failed' }
+      : agent.phase === 'killed'
+        ? { color: 'error', text: 'Stopped' }
+        : agent.phase === 'completed'
+          ? { color: 'subtle', text: 'Done' }
+          : pct !== null && pct >= 80
+            ? { color: 'error', text: 'Near window limit' }
+            : pct !== null && pct >= 50
+              ? { color: 'warning', text: 'Filling up' }
+              : { color: 'success', text: 'Healthy' }
+
+  const forkDelta = agent.isFork && agent.baseTokens !== undefined ? Math.max(0, agent.tokens - agent.baseTokens) : undefined
+  const inheritedTokens = agent.isFork && agent.baseTokens !== undefined ? Math.min(agent.baseTokens, agent.tokens) : 0
+  const ownWorkTokens = agent.isFork && agent.baseTokens !== undefined ? Math.max(0, agent.tokens - agent.baseTokens) : agent.tokens
+
+  // Derive rate per minute from the last contiguous post-compaction window of ~5s samples
+  const samples = agent.samples.slice(-16)
+  let segStart = 0
+  for (let i = 1; i < samples.length; i++) {
+    const prev = samples[i - 1] ?? 0
+    const curr = samples[i] ?? 0
+    if (prev > 0 && curr < prev * 0.75) segStart = i
+  }
+  const seg = samples.slice(segStart)
+  let ratePerMin = 0
+  if (seg.length >= 2) {
+    const delta = (seg[seg.length - 1] ?? 0) - (seg[0] ?? 0)
+    const elapsedSec = (seg.length - 1) * 5
+    if (delta > 0 && elapsedSec > 0) ratePerMin = Math.round((delta / elapsedSec) * 60)
+  }
+  const rateText = ratePerMin > 0 ? `+${fmt(ratePerMin)}/min` : ''
+
+  const cacheLeft = agent.cacheEnd !== undefined && agent.cacheEnd !== null ? agent.cacheEnd - d.now : null
+  const isCold = cacheLeft !== null && cacheLeft <= 0
+  const canWrapUp = agent.phase === 'running' || agent.phase === 'waiting' || agent.phase === 'idle'
+
+  const allEaters = (agent.eaters ?? []).map(e => ({ ...e, tokens: Math.round(e.tokens * d.live.scale) }))
+  const floor = agent.window && agent.window > 0 ? Math.max(GUARD_FLOOR, agent.window * 0.01) : GUARD_FLOOR
+  const eaten = allEaters.filter(e => e.tokens >= floor)
+  const unguarded = unguardedGuards(eaten, d.guards)
+  const unguardedCount = unguarded.length
+  const guardTarget = unguardedCount === 0 ? undefined : nextGuard(eaten, d.guards, d.agentGuardTargetIdx ?? 0)
+  const canGuard = guardTarget !== undefined
+
+  const nextStep: NextStep | undefined =
+    pct !== null && pct >= 80 && canWrapUp
+      ? {
+          text: agent.wrappedUp ? 'Wrap-up requested — waiting for summary' : 'Ask subagent to wrap up',
+          detail: agent.wrappedUp ? undefined : isWeb ? 'Sends a wrap-up request to its inbox' : 'u sends a wrap-up request',
+          color: 'error',
+          press: agent.wrappedUp ? undefined : 'wrapUp',
+        }
+      : guardTarget !== undefined
+        ? {
+            text: 'One output takes a lot of room',
+            detail: `${isWeb ? 'Guard asks' : 'x asks'} Claude to ${guardActionDetail(guardTarget)} next time`,
+            color: 'warning',
+            press: 'guard',
+          }
+        : agent.phase === 'failed'
+          ? { text: 'Subagent failed', color: 'error', press: 'back' }
+          : isWeb
+            ? undefined
+            : { text: 'Nothing to do now' }
+
+  return {
+    agent,
+    pct,
+    overWindow,
+    room,
+    status,
+    forkDelta,
+    inheritedTokens,
+    ownWorkTokens,
+    noMetrics,
+    samples,
+    ratePerMin,
+    rateText,
+    cacheLeft,
+    isCold,
+    canWrapUp,
+    allEaters,
+    eaten,
+    guardTarget,
+    unguardedCount,
+    canGuard,
+    nextStep,
+  }
+}
+
+export const agentSnapshotOf = (
+  agent: Subagent,
+  fv: Pick<AgentFocusView, 'inheritedTokens' | 'ownWorkTokens'>,
+): Snapshot => {
+  const window = agent.window && agent.window > 0 ? agent.window : Math.max(agent.tokens, 1)
+  const free = Math.max(0, window - agent.tokens)
+  const rows: Row[] =
+    fv.inheritedTokens > 0
+      ? [
+          { name: 'Inherited', tokens: fv.inheritedTokens, color: '#b5835a', kind: 'used' },
+          { name: 'Own work', tokens: fv.ownWorkTokens, color: '#d97757', kind: 'used' },
+          { name: 'Free space', tokens: free, color: 'subtle', kind: 'free' },
+        ]
+      : [
+          { name: 'Own work', tokens: agent.tokens, color: '#d97757', kind: 'used' },
+          { name: 'Free space', tokens: free, color: 'subtle', kind: 'free' },
+        ]
+  return {
+    at: agent.lastAt ?? agent.startedAt,
+    detail: 'summary',
+    tokens: agent.tokens,
+    window,
+    percent: window > 0 ? Math.min(100, Math.round((agent.tokens / window) * 100)) : 0,
+    rows,
+    memory: [],
+    mcp: [],
+    skills: [],
+    model: agent.model ?? '',
+    grid: [],
+    legend: [],
+    counted: agent.tokens,
+    measuredAgainst: window,
+    limits: [],
+    cost: agent.cost,
+  }
+}
 
 export type PaneView = {
   isExact: boolean
@@ -373,6 +764,7 @@ export type PaneView = {
   cache: { end: number | null; left: number; isCold: boolean }
   runway: Runway
   turnZeroAudit: TurnZeroAudit | null
+  subagents: SubagentsView
   nextStep: NextStep | undefined
 }
 
@@ -420,6 +812,9 @@ export const derivePaneView = (d: PaneData, mode?: 'web' | 'terminal'): PaneView
   const left = end === null ? 0 : end - d.now
   const isCold = end !== null && left <= 0
 
+  const subagents = deriveSubagentsView(d.agents ?? [], d.now, d.expanded)
+  const hot = subagents.hotAgent
+
   const nextStep: NextStep | undefined = d.compacting
     ? { text: 'Keeping your goal, rules and decisions…', color: 'claude' }
     : canResume && picker.state === 'closed'
@@ -431,25 +826,32 @@ export const derivePaneView = (d: PaneData, mode?: 'web' | 'terminal'): PaneView
             color: 'error',
             press: 'compact',
           }
-        : !isWeb && flagged.length > 0 && !isExact
-          ? { text: '~ rows may be large: count exactly', color: 'warning', press: 'exact' }
-          : pressure >= 0.5 && canGuard
-            ? {
-                text: 'One output takes a lot of room',
-                detail: `${isWeb ? 'Guard asks' : 'x asks'} Claude to ${guardActionDetail(guardTarget)} next time`,
-                color: 'warning',
-                press: 'guard',
-              }
-            : pressure >= 0.5
+        : hot !== undefined && hot.pct !== null && hot.window !== undefined
+          ? {
+              text: `Subagent ${hot.name} at ${hot.pct}% of ${fmt(hot.window)}`,
+              detail: isWeb ? 'Open to wrap up or guard its outputs' : 'a opens to wrap up or guard',
+              color: 'warning',
+              press: 'inspectHotAgent',
+            }
+          : !isWeb && flagged.length > 0 && !isExact
+            ? { text: '~ rows may be large: count exactly', color: 'warning', press: 'exact' }
+            : pressure >= 0.5 && canGuard
               ? {
-                  text: 'Hand off before it gets tight',
-                  detail: isWeb ? 'Writes a note a fresh session starts from' : 'writes a note a fresh session starts from',
+                  text: 'One output takes a lot of room',
+                  detail: `${isWeb ? 'Guard asks' : 'x asks'} Claude to ${guardActionDetail(guardTarget)} next time`,
                   color: 'warning',
-                  press: 'handoff',
+                  press: 'guard',
                 }
-              : isWeb
-                ? undefined
-                : { text: 'Nothing to do now' }
+              : pressure >= 0.5
+                ? {
+                    text: 'Hand off before it gets tight',
+                    detail: isWeb ? 'Writes a note a fresh session starts from' : 'writes a note a fresh session starts from',
+                    color: 'warning',
+                    press: 'handoff',
+                  }
+                : isWeb
+                  ? undefined
+                  : { text: 'Nothing to do now' }
 
   return {
     isExact,
@@ -484,6 +886,7 @@ export const derivePaneView = (d: PaneData, mode?: 'web' | 'terminal'): PaneView
     cache: { end, left, isCold },
     runway: deriveRunway(d.live.history, budget, snap.tokens),
     turnZeroAudit: deriveTurnZeroAudit(snap, d.live.fresh),
+    subagents,
     nextStep,
   }
 }
