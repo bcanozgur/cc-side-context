@@ -307,6 +307,42 @@ export async function remember($: EngineInterface, before: readonly SessionMessa
   }
 }
 
+// Whether a reading with no `compacted` on record shows one all the same: no
+// response of the window yet, and far fewer tokens than the meter holds
+export const isUnheardCompaction = (b: SessionContextUsage['breakdown'], prev: Pick<Snapshot, 'tokens' | 'counted'> | null): boolean =>
+  b !== undefined &&
+  b.apiUsage === null &&
+  prev !== null &&
+  prev.tokens > 0 &&
+  prev.counted > 0 &&
+  b.totalTokens > 0 &&
+  b.totalTokens < prev.counted * 0.75 &&
+  b.totalTokens < prev.tokens * 0.75
+
+// The /compact the pane ran has come back. The engine skips this plugin's own
+// command.run hook for a command the plugin raised, and the desktop app has
+// compacted without raising the other compaction hooks either: the meter then
+// held the old fill until the next reply. So the outcome is read here, from the
+// transcript, and merges with whatever the hooks did record.
+async function finishCommand($: EngineInterface, deps: CompactDeps, before: readonly SessionMessage[], from: Live) {
+  const messages = await $.session.messages().catch(() => [])
+  const l = await deps.getLive()
+  // Set anew by a hook since the command began, not left by an earlier compaction
+  const isHeard = l.compacted?.kind === 'compact' && l.compacted.at !== from.compacted?.at
+  // A command that compacted nothing wrote no summary
+  if (isHeard || summariesOf(before, messages).length > 0) {
+    const isRemembered = isHeard && l.compacted?.compactSeen === true
+    const rec = await recordCompaction(
+      $,
+      { seenKey: 'cmdSeen', before: from.snapshot?.tokens, after: afterOf(undefined, messages, l), markMetric: true },
+      deps,
+    )
+    if (!isRemembered) await remember($, before, messages, deps)
+    if (!rec.alreadyMetricBumped) await bumpMetric($, 'compactionsManual')
+  }
+  deps.remeasure()
+}
+
 // Compaction with the keep-list. The plugin's own call does not pass through
 // its own compaction hook, so it brings the list and does its own counting.
 // The pane shows "Compacting…" while the summary is written, which takes a while.
@@ -316,8 +352,9 @@ export async function compact($: EngineInterface, deps: CompactDeps) {
   await cancelCacheAlarm($)
   const startedId = ++deps.seq.compactSeq
   deps.seq.activeCompactId = startedId
+  let messages: readonly SessionMessage[] = []
   try {
-    const messages = await $.session.messages()
+    messages = await $.session.messages()
     const vcs = await readVcsContext($)
     const result = await $.session.compact({ instructions: preserveOf(messages, vcs) })
     if (result.skip !== undefined) $.ui.toast(`Not compacted: ${result.skip}`)
@@ -349,7 +386,9 @@ export async function compact($: EngineInterface, deps: CompactDeps) {
       if (deps.seq.activeCompactId === startedId) deps.seq.activeCompactId = null
       try {
         $.ui.toast('Compacting with the keep-list…')
+        const from = await deps.getLive()
         await $.command.run({ command: 'compact' })
+        await finishCommand($, deps, messages, from).catch(() => deps.remeasure())
       } catch (err2) {
         await $.ui.copy({ text: '/compact' }).catch(() => undefined)
         $.ui.toast(`Could not compact from the pane: ${reasonOf(err2)}. Type /compact (copied).`, { timeoutMs: 10_000 })

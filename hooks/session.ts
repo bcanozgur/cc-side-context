@@ -15,7 +15,7 @@ import {
 } from './analysis'
 import { cacheEndOf, cacheOf, checkCacheAlarmOnTick, readPin } from './cache'
 import { redactSafe } from './caps'
-import { type CompactSeq, HISTORY, compactedSnapshot, isStaleBreakdown, isStaleFill, memoOf, setupIn, wholeOf } from './compact'
+import { type CompactSeq, HISTORY, compactedSnapshot, isStaleBreakdown, isStaleFill, isUnheardCompaction, memoOf, setupIn, wholeOf } from './compact'
 import { readMetrics } from './metrics'
 import { glyphOf, scaled, top, TITLE } from './pane'
 
@@ -181,16 +181,7 @@ export async function refresh($: EngineInterface, deps: SessionDeps, detail: Sna
   const context = seeded !== undefined ? { ...usage.context, tokens: seeded, percent: undefined } : usage.context
   let next: Snapshot
   const freshAfterCompact = compacted !== undefined && !isStaleBreakdown(b, compacted)
-  const unhookedCompact =
-    compacted === undefined &&
-    b !== undefined &&
-    b.apiUsage === null &&
-    prev !== null &&
-    prev.tokens > 0 &&
-    prev.counted > 0 &&
-    b.totalTokens > 0 &&
-    b.totalTokens < prev.counted * 0.75 &&
-    b.totalTokens < prev.tokens * 0.75
+  const unhookedCompact = compacted === undefined && isUnheardCompaction(b, prev)
   if (compacted) {
     // Until the first response of the compacted window arrives, any reported
     // context.tokens belongs to the pre-compact window: ignore it.
@@ -252,7 +243,11 @@ export async function refresh($: EngineInterface, deps: SessionDeps, detail: Sna
           }
         : {}),
       snapshot: next,
-      stats: { ...l.stats, peak: Math.max(l.stats.peak, next.tokens) },
+      stats: {
+        ...l.stats,
+        peak: Math.max(l.stats.peak, next.tokens),
+        compactions: l.stats.compactions + (!l.compacted && unhookedCompact ? 1 : 0),
+      },
       ...compactPatch,
       ...(detail === 'full' ? { exactAt: now, ...(scale !== undefined ? { scale } : {}) } : {}),
     }
@@ -569,6 +564,16 @@ export async function onTick($: EngineInterface, options: PluginOptions, deps: S
     return
   }
   if (l.compacted !== undefined && l.compacted.after === undefined && (open || stripShown)) remeasure($, deps)
+  // A compaction no hook told of (the desktop app, a typed /compact or an auto
+  // one between turns) shows only in the breakdown. Written over the figures
+  // only when it is one, so an exact count stays up
+  if (l.compacted === undefined && !seq.isRunning && (open || stripShown)) {
+    const usage = await $.session.usage({ breakdown: 'summary' }).catch(() => undefined)
+    if (isUnheardCompaction(usage?.context.breakdown, snap)) {
+      remeasure($, deps)
+      return
+    }
+  }
   const at = l.lastReply
   if (at === null || snap.tokens < COLD_FLOOR) return
   const end = cacheEndOf(l, options)

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.15.1 · 2026-12-23
+
+**Fixes**
+
+- **Compact on the desktop app updates the pane and the strip at once.** The desktop app can run the pane's `/compact` without raising a compaction hook, so both bars kept the old fill until the next message. The button now reads the outcome from the session itself, and still counts the compaction once when the hooks are raised.
+- **A compaction no hook told of is found within 30 seconds.** While the pane or the strip is shown and the session is idle, the 30-second tick checks for one, so a typed `/compact` or an auto-compact updates the bars without a new message.
+
 ## 0.15.0 · 2026-12-20
 
 **New**

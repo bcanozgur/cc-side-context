@@ -48,6 +48,7 @@ import { REPO_GUARDS, guardRoots } from '../hooks/guards'
 import { HANDOFF, HANDOFF_IGNORE, RESUME, handoffPressed, safeBranchSlug } from '../hooks/handoff'
 import { EMPTY_METRICS, bumpMetric, readMetrics } from '../hooks/metrics'
 import { wrapUpAgent } from '../hooks/agents'
+import { type CompactDeps, compact, recordCompaction } from '../hooks/compact'
 import { shownEaters } from '../hooks/pane'
 import { drawPane } from '../hooks/pane'
 import { drawWebPane, meterSource, unfollowOffset } from '../hooks/pane-web'
@@ -5349,6 +5350,150 @@ test('unhooked compaction fallback drops stale usage.context.tokens on prompt.su
   expect(JSON.stringify(await pane.drawn())).toContain('12%')
   await band.unmount()
   await pane.unmount()
+})
+
+// The desktop app has compacted without raising one compaction hook
+const silentDesktop = async ($: Parameters<TestBody>[0], on: On) => {
+  const current = compactWindow(308_000)
+  const spent = { input_tokens: 308_000, output_tokens: 500, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+  current.context.breakdown = { ...current.context.breakdown!, apiUsage: spent }
+  let messages: SessionMessage[] = transcript
+  const { clock } = engine(on, current, () => messages)
+  mock.store(on)
+  on('session.id', () => ({ value: 'silent' }))
+  on('ui.render', { component: 'AbovePrompt' }, () => ({ type: 'Box', props: {}, children: [] }) as never)
+  const install = () => {
+    messages = [{ role: 'user', text: 'Summary of the session so far.', toolUses: [] }]
+    const categories = current.context.breakdown!.categories.map(c =>
+      c.name === 'Messages' ? { ...c, tokens: 35_000 } : c.kind === 'free' ? { ...c, tokens: 318_000 } : c,
+    )
+    // The fill goes unreported until the next reply
+    current.context = {
+      window: 1_000_000,
+      breakdown: { ...current.context.breakdown!, totalTokens: 48_000, categories, apiUsage: null },
+    }
+  }
+  await $.session.start({ ...START, surface: 'desktop' })
+  await clock.settle()
+  await $.turn.complete(turn)
+  const band = await strip($, 'desktop', 140)
+  const pane = await $.ui.mount({
+    plugin: 'cc-side-context',
+    surface: 'desktop',
+    component: 'Pane',
+    requestId: PANE,
+    props: { title: 'Context', isFocused: false, bodyColumns: 52, placement: 'dock' } as never,
+  })
+  await clock.settle()
+  const drawn = async () => [JSON.stringify(await band.drawn()), JSON.stringify(await pane.drawn())] as const
+  for (const d of await drawn()) expect(d).toContain('Near auto-compact')
+  const compactions = async () => (await $.command.run(run('stats'))).text
+  return { clock, drawn, install, compactions }
+}
+
+// `compact` against an engine that refuses session.compact as the desktop does.
+// `onCompact` is what the /compact command does to the session
+const desktopCompact = async (onCompact: (set: (m: SessionMessage[]) => void, deps: CompactDeps, $: never) => void | Promise<void>) => {
+  let live = viewLive(viewSnapshot({ tokens: 308_000 }))
+  let messages: SessionMessage[] = transcript
+  let isCompacting = false
+  let remeasured = 0
+  const commands: string[] = []
+  const toasts: string[] = []
+  const stored = new Map<string, unknown>()
+  const deps: CompactDeps = {
+    getLive: async () => live,
+    patch: async fn => {
+      live = { ...live, ...fn(live) }
+    },
+    getCompacting: async () => isCompacting,
+    setCompacting: async v => {
+      isCompacting = v
+    },
+    remeasure: () => {
+      remeasured++
+    },
+    seq: { fillSeq: 0, compactSeq: 0, activeCompactId: null, isRunning: false },
+  }
+  const fake = {
+    session: {
+      id: async () => 'silent',
+      cwd: async () => '/repo',
+      messages: async () => messages,
+      compact: async () => {
+        throw new Error('compaction is not available in a headless session')
+      },
+    },
+    command: {
+      run: async (c: { command: string }) => {
+        commands.push(c.command)
+        await onCompact(m => (messages = m), deps, fake)
+        return { text: '' }
+      },
+    },
+    clock: { now: async () => 1_000_000, after: () => undefined },
+    store: {
+      get: async (k: string) => stored.get(k),
+      set: async (k: string, v: unknown) => void stored.set(k, v),
+      update: async (k: string, fn: (v: unknown) => unknown) => {
+        stored.set(k, fn(stored.get(k)))
+        return stored.get(k)
+      },
+      delete: async (k: string) => void stored.delete(k),
+      keys: async () => [...stored.keys()],
+    },
+    ui: {
+      toast: (text: string) => void toasts.push(text),
+      cancelNotify: async () => ({ isSent: true }),
+      copy: async () => undefined,
+    },
+  } as never
+  await compact(fake, deps)
+  expect(commands).toEqual(['compact'])
+  expect(isCompacting).toBe(false)
+  expect(toasts.filter(t => /could not|failed/i.test(t))).toEqual([])
+  return { live, remeasured, manual: (await readMetrics(fake)).compactionsManual ?? 0 }
+}
+const summarized: SessionMessage[] = [{ role: 'user', text: 'Summary of the session so far.', toolUses: [] }]
+
+test('Compact on the desktop reads its own outcome when no compaction hook is raised', async () => {
+  const { live, remeasured, manual } = await desktopCompact(set => set(summarized))
+  expect(live.compacted?.kind).toBe('compact')
+  expect(live.stats.compactions).toBe(1)
+  expect(live.memo.summaries).toHaveLength(1)
+  expect(manual).toBe(1)
+  expect(remeasured).toBeGreaterThan(0)
+})
+
+test('Compact on the desktop counts once when the hooks are raised too', async () => {
+  const { live, manual } = await desktopCompact(async (set, deps, $) => {
+    set(summarized)
+    await recordCompaction($, { seenKey: 'boundarySeen', before: 308_000, after: 48_000, markMetric: true }, deps)
+    await bumpMetric($, 'compactionsManual')
+  })
+  expect(live.stats.compactions).toBe(1)
+  expect(manual).toBe(1)
+})
+
+test('Compact on the desktop that compacted nothing leaves the figures as they were', async () => {
+  const { live, manual } = await desktopCompact(() => undefined)
+  expect(live.compacted).toBeUndefined()
+  expect(live.snapshot?.tokens).toBe(308_000)
+  expect(live.stats.compactions).toBe(0)
+  expect(manual).toBe(0)
+})
+
+test('a compaction no hook told of is found within half a minute, no message needed', async ($, on) => {
+  const { clock, drawn, install, compactions } = await silentDesktop($, on)
+  install()
+  await clock.advance(31_000)
+  await clock.settle()
+  for (const d of await drawn()) {
+    expect(d).toContain('Healthy')
+    expect(d).toContain('12%')
+  }
+  await clock.advance(60_000)
+  expect(await compactions()).toContain('compactions 1 ')
 })
 
 // --- Subagent context visibility & interactive controls ---
