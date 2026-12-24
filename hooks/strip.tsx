@@ -6,6 +6,7 @@ import {
   agentSnapshotOf,
   deriveAgentFocusView,
   deriveRunway,
+  isQualityMark,
   deriveSubagentsView,
   deriveTurnZeroAudit,
   formatResetIn,
@@ -232,7 +233,8 @@ export const drawStrip = (ui: Ui, d: StripData, actions: StripActions) => {
   const budget = budgetOf(snap, d.quality)
   const status = statusOf(snap, d.quality, d.compacting)
   const share = Math.round((snap.tokens / Math.max(1, snap.window)) * 100)
-  const room = budget - snap.tokens
+  // Of the window, as the share beside it: two scales in one row read as a bug
+  const room = snap.window - snap.tokens
   const canCompact = status.pressure >= 0.8 && !d.compacting
 
   const extras: { text: string; color?: 'warning' | 'error' }[] = []
@@ -255,7 +257,7 @@ export const drawStrip = (ui: Ui, d: StripData, actions: StripActions) => {
       color: hot.percent >= 100 ? 'error' : 'warning',
     })
   }
-  const runway = d.history ? deriveRunway(d.history, budget, snap.tokens) : undefined
+  const runway = d.history ? deriveRunway(d.history, snap.compactAt ?? snap.window, snap.tokens) : undefined
   if (runway && runway.turnsLeft !== null && runway.turnsLeft > 0 && runway.turnsLeft <= 8) {
     extras.push({ text: `~${runway.turnsLeft} turns` })
   }
@@ -296,7 +298,7 @@ export const drawStrip = (ui: Ui, d: StripData, actions: StripActions) => {
             lens: LENS,
             isFull: true,
             showTicks: false,
-            alt: `${share}% of the ${fmt(snap.window)} window in use, limit at ${fmt(budget)}`,
+            alt: `${share}% of the ${fmt(snap.window)} window in use${budget < snap.window ? `, ${isQualityMark(snap, budget) ? 'quality limit' : 'auto-compact'} at ${fmt(budget)}` : ''}`,
             turn: { isRunning: d.isRunning, now: d.now },
           })}
         </Box>
@@ -335,18 +337,18 @@ export const drawStrip = (ui: Ui, d: StripData, actions: StripActions) => {
     )
   }
 
-  // On the desktop the scale beside the bar gives the window, so the words
-  // keep what is left and of which limit, the one its pin marks
+  // What is left and of which window: 1M where it is 1M, 400k where
+  // auto-compact runs on 400k
   const audit = d.inlineBadges !== false ? deriveTurnZeroAudit(snap, d.fresh ?? null) : null
   const auditNote = audit ? `Setup ${fmt(audit.setupTokens)} (${audit.topName} ${fmt(audit.topTokens)})` : undefined
   const baseFigures =
     room >= 0
       ? isWeb
-        ? `${fmt(room)} left of ${tickOf(budget)}`
-        : `${fmt(snap.tokens)} of ${fmt(budget)} · ${fmt(room)} left`
+        ? `${fmt(room)} left of ${tickOf(snap.window)}`
+        : `${fmt(snap.tokens)} of ${fmt(snap.window)} · ${fmt(room)} left`
       : isWeb
-        ? `${fmt(-room)} over ${tickOf(budget)}`
-        : `${fmt(-room)} over ${fmt(budget)}`
+        ? `${fmt(-room)} over ${tickOf(snap.window)}`
+        : `${fmt(-room)} over ${fmt(snap.window)}`
   const figures = auditNote && (isWeb || d.columns >= 95) ? `${baseFigures} · ${auditNote}` : baseFigures
   // A narrow terminal keeps the verdict and the buttons, and drops the rest first
   const isNarrow = !isWeb && d.columns < 70

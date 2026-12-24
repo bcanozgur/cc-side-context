@@ -55,11 +55,12 @@ export const PART: Record<string, string> = {
 }
 export const OTHER = '#8c939c'
 
-// The room Claude Code keeps free at the window's end, past auto-compact's
-// threshold, so the compaction itself has space to run: the window less the
-// threshold (400k − 367k), nothing with auto-compact off. It is never in
-// context; the meter paints it, and In context lists it apart
-export const BUFFER = { name: 'Autocompact buffer', color: '#5f6b7a' } as const
+// The room Claude Code keeps free at the window's end, so a compaction has
+// space to run: the window less auto-compact's threshold (400k − 367k), or 3k
+// with auto-compact off. It is never in context; the meter paints it, and In
+// context lists it apart. Named as /context names it
+export const BUFFER = { color: '#5f6b7a' } as const
+export const bufferName = (snap: Pick<Snapshot, 'compactAt'>): string => (snap.compactAt === undefined ? 'Compact buffer' : 'Autocompact buffer')
 // In the terminal's cells: a denser shade than the pale window past the mark
 export const BUFFER_CELL: { glyph: string; color: Color } = { glyph: '▒', color: 'subtle' }
 export const colorOf = (name: string): string => PART[labelOf(name)] ?? OTHER
@@ -258,7 +259,7 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
   const status: { color: Color; text: string } = d.compacting
     ? { color: 'claude', text: '◌ Compacting' }
     : pressure >= 0.8
-      ? { color: 'error', text: isQualityFirst ? '● Time to compact' : '● Near compact' }
+      ? { color: 'error', text: isQualityFirst || snap.compactAt === undefined ? '● Time to compact' : '● Near compact' }
       : pressure >= 0.5
         ? { color: 'warning', text: '● Filling' }
         : { color: 'success', text: '● Healthy' }
@@ -416,8 +417,7 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
   const footer = `${isExact ? 'Exact count' : 'Estimate'} · ${time}${saved}`
   // Of the window, as Claude Code's own status line counts it
   const percent = view.percent
-  // What is left before the mark, or how far past it; the window's room when
-  // there is no mark
+  // What is left of the window, or how far past it
   const roomText = (before: number) =>
     before >= 0 ? <Text dimColor>{`${fmt(before)} left`}</Text> : <Text bold color="error">{`${fmt(-before)} over`}</Text>
 
@@ -479,7 +479,16 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
           </Box>
         )}
       </Box>
-      {/* The mark, in the status colour: where the pane warns, and the room before it */}
+      {/* With a mark, a row of its own: beside the mark it reads as the mark's */}
+      {hasMark && (
+        <Box width={width}>
+          <Text wrap="truncate-end">
+            {roomText(room)}
+            <Text dimColor>{` ${room >= 0 ? 'of' : 'past'} the window`}</Text>
+          </Text>
+        </Box>
+      )}
+      {/* The mark, in the status colour: where the pane warns */}
       {hasMark && (
         <Box width={width} justifyContent="space-between">
           <Box flexShrink={1}>
@@ -487,9 +496,6 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
               <Text color={status.color}>{`${d.desktop ? '■' : mark} `}</Text>
               <Text dimColor>{`${markLabel} ${fmt(budget)}`}</Text>
             </Text>
-          </Box>
-          <Box flexShrink={0} paddingLeft={1}>
-            {roomText(room)}
           </Box>
         </Box>
       )}
@@ -575,7 +581,7 @@ export const drawPane = ({ Box, Text, Button }: Ui, d: PaneData, actions: PaneAc
         line({ mark: '■ ', markColor: SETUP_COLOR, label: 'Setup', detail: 'loaded at start', value: kilo(setupTokens), share: partShare(setupTokens), isShareBold: true })}
       {setup.map((r, i) => row(r, i === setup.length - 1 ? 'last' : 'mid'))}
       {view.buffer > 0 &&
-        line({ mark: '▒ ', markColor: BUFFER_CELL.color, label: 'Buffer', detail: 'kept free for auto-compact', value: kilo(view.buffer), share: '', dim: true })}
+        line({ mark: '▒ ', markColor: BUFFER_CELL.color, label: 'Buffer', detail: snap.compactAt === undefined ? 'kept free for /compact' : 'kept free for auto-compact', value: kilo(view.buffer), share: '', dim: true })}
     </Box>,
     undefined,
     fmt(inContext),

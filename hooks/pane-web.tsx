@@ -7,6 +7,7 @@ import {
   type PaneData,
   type Ui,
   BUFFER,
+  bufferName,
   colorOf,
   labelOf,
   ruleOf,
@@ -22,6 +23,7 @@ import {
   formatResetIn,
   formatRunwayText,
   isHeavy,
+  isQualityMark,
   isSubagentsTrayOpen,
   sparklineSvg,
   sparklineText,
@@ -174,14 +176,17 @@ const drawMeter = (m: { snap: Snapshot; delta: number; budget: number; W: number
     // A part of 1k or more is never thinner than a sliver
     return { ...p, from: x(from), w: Math.max(p.tokens >= 1_000 ? 1.5 : 0, x(at) - x(from)) }
   })
-  // The buffer after the parts, so a column over both names the context
-  const bufferSpan = buffer > 0 && bufferFrom < span ? { name: BUFFER.name, tokens: buffer, color: BUFFER.color, from: x(bufferFrom), w: W - x(bufferFrom), isBuffer: true } : undefined
+  // The buffer after the parts, so a column over both names the context. 3k
+  // of 1M is under a pixel: it never draws thinner than a sliver
+  const bufferX = Math.min(x(bufferFrom), W - 3)
+  const bufferSpan = buffer > 0 && bufferFrom < span ? { name: bufferName(snap), tokens: buffer, color: BUFFER.color, from: bufferX, w: W - bufferX, isBuffer: true } : undefined
   if (bufferSpan) spans.push(bufferSpan)
   const rects = spans
     .filter(p => !p.isBuffer)
     .map(p => `<rect x="${p.from.toFixed(1)}" width="${p.w.toFixed(1)}" height="${BH}" fill="${p.color}"/>`)
     .join('')
   const isMarked = budget < span
+  const markName = budget >= snap.window ? 'the window' : isQualityMark(snap, budget) ? 'the quality limit' : 'auto-compact'
   const mark = x(budget)
   const bar =
     `<g id="bar" clip-path="url(#r)"><rect width="${W}" height="${BH}" fill="#80808033"/>` +
@@ -247,8 +252,8 @@ const drawMeter = (m: { snap: Snapshot; delta: number; budget: number; W: number
     const p = partAt(i)
     const room = Math.max(W - lensAt - gap, lensAt - gap)
     const forms = [
-      { size: true, note: p.isPast ? '  · over the limit' : p.isBuffer ? '  · kept free for compaction' : '' },
-      { size: true, note: p.isPast ? '  · over' : p.isBuffer ? '  · reserved' : '' },
+      { size: true, note: p.isPast ? `  · past ${markName}` : p.isBuffer ? '  · kept free for compaction' : '' },
+      { size: true, note: p.isPast ? '  · past mark' : p.isBuffer ? '  · reserved' : '' },
       { size: true, note: '' },
       { size: false, note: '' },
     ]
@@ -366,18 +371,18 @@ export const meterBox = (
   // in whole numbers, too coarse for a sliver
   const weight = (tokens: number) => +((Math.max(0, tokens) / span) * 1000).toFixed(3)
 
-  type Piece = { from: number; to: number; color: string; isPart: boolean; isTrack?: boolean }
+  type Piece = { from: number; to: number; color: string; isPart: boolean; isTrack?: boolean; isBuffer?: boolean }
   let at = 0
   const pieces: Piece[] = parts.map(p => ({ from: at, to: (at += p.tokens), color: p.color, isPart: true }))
   // The free track up to the buffer, then the buffer to the window's end
   const trackEnd = buffer > 0 ? Math.max(at, bufferFrom) : span
   if (at < trackEnd) pieces.push({ from: at, to: trackEnd, color: TRACK.before, isPart: false, isTrack: true })
-  if (buffer > 0 && trackEnd < span) pieces.push({ from: trackEnd, to: span, color: BUFFER.color, isPart: false })
+  if (buffer > 0 && trackEnd < span) pieces.push({ from: trackEnd, to: span, color: BUFFER.color, isPart: false, isBuffer: true })
   const before = pieces.filter(p => p.from < cut).map(p => ({ ...p, to: Math.min(p.to, cut) }))
   const past = pieces.filter(p => p.to > cut).map(p => ({ ...p, from: Math.max(p.from, cut), color: p.isTrack ? TRACK.past : p.color }))
-  // A part of 1k or more is never thinner than a sliver
+  // A part of 1k or more, and the buffer, are never thinner than a sliver
   const piece = (p: Piece) => (
-    <Box width={0} flexGrow={weight(p.to - p.from)} minWidth={p.isPart && p.to - p.from >= 1_000 ? 0.2 : 0} height="100%" backgroundColor={p.color} />
+    <Box width={0} flexGrow={weight(p.to - p.from)} minWidth={p.isBuffer ? 0.35 : p.isPart && p.to - p.from >= 1_000 ? 0.2 : 0} height="100%" backgroundColor={p.color} />
   )
   // The limit is a pin through the bar, standing out above and below it, so
   // it reads over any part colour; a mid grey, as clear on a light page as
@@ -900,12 +905,11 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
     ...(end === null ? [] : [isCold ? 'cache cold' : `cache ${Math.max(1, Math.ceil(left / 60_000))}m`]),
     ...(snap.cost !== undefined && snap.cost >= 0.01 ? [`$${snap.cost.toFixed(2)}`] : []),
     ...(d.savedTokens && d.savedTokens > 0 ? [`saved ~${fmt(d.savedTokens)}`] : []),
+    ...(snap.compactAt === undefined ? ['auto-compact off'] : []),
   ]
 
-  // The verdict leads with the share of the limit it is read from, so the
-  // figure and the advice under it tell the same story; the window's own
-  // share is the meter's to show
-  const limitShare = view.limitShare
+  // Every figure is of the window, as on the strip and in /context; the limit
+  // the meter's pin marks is named after them
   const summary = (
     <Box key="summary" flexDirection="column" width="100%" borderStyle="round" borderColor="subtle" paddingX={1} flexShrink={0}>
       <Box width="100%" justifyContent="space-between">
@@ -916,15 +920,15 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
           </Text>
         </Box>
         <Box flexShrink={0} paddingLeft={1}>
-          <Text bold>{`${limitShare}%`}</Text>
-          <Text dimColor>{isMarked ? ` of ${tickOf(budget)}` : ' of window'}</Text>
+          <Text bold>{`${windowShare}%`}</Text>
+          <Text dimColor>{` of ${tickOf(snap.window)}`}</Text>
         </Box>
       </Box>
       {meter()}
       <Box width="100%" {...clip}>
         <Text wrap="wrap">
           {room >= 0 ? <Text bold>{`${fmt(room)} left`}</Text> : <Text bold color="error">{`${fmt(-room)} over`}</Text>}
-          <Text dimColor>{` ${room >= 0 ? 'before' : 'past'} the ${fmt(budget)} ${limitLabel}`}</Text>
+          <Text dimColor>{` ${room >= 0 ? 'of' : 'past'} the ${tickOf(snap.window)} window${budget < snap.window ? ` · ${limitLabel} at ${tickOf(budget)}` : ''}`}</Text>
         </Text>
       </Box>
       <Box width="100%" {...clip}>
@@ -1040,11 +1044,11 @@ export const drawWebPane = (ui: Ui, d: PaneData, actions: PaneActions) => {
           key: 'row-buffer',
           mark: { colors: [BUFFER.color] },
           label: 'Buffer',
-          detail: 'kept free for auto-compact',
+          detail: snap.compactAt === undefined ? 'kept free for /compact' : 'kept free for auto-compact',
           value: fmt(buffer),
           // Not in context, so no share of it
           share: '',
-          tip: `Claude Code keeps the window's last ${fmt(buffer)} free, so auto-compact at ${fmt(snap.window - buffer)} has room to run`,
+          tip: snap.compactAt === undefined ? `Auto-compact is off: Claude Code keeps only the window's last ${fmt(buffer)} free, for a /compact` : `Claude Code keeps the window's last ${fmt(buffer)} free, so auto-compact at ${fmt(snap.window - buffer)} has room to run`,
         })}
       {!isExact && view.flagged.length > 0 && (
         <Box key="row-estimate-note" width="100%" marginTop={0.5} {...clip}>

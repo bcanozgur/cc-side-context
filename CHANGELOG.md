@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.15.2 · 2026-12-24
+
+**Fixes**
+
+- **Every figure is of the window.** On a 1M window the strip gave the share of 1M but the room of the 400k quality limit: `Healthy 8% · 320.2k left of 400k`, `Over 89% · 494.1k over 400k`. It now reads `920.2k left of 1M`, or `left of 400k` where auto-compact runs on 400k, and says `Over` only past the window itself. The pane, the prompt hint and the turns left follow. The quality limit stays a mark on the meter, named in the pane, and still brings up **Compact**.
+- **The buffer shows with auto-compact off.** With `autoCompactEnabled: false` Claude Code reports no threshold and a 3k `Compact buffer` in place of the 33k one, and the meter drew none. It is now read from `/context`'s own row and never drawn thinner than a sliver. The desktop pane also says `auto-compact off`, as the terminal's did.
+
 ## 0.15.1 · 2026-12-23
 
 **Fixes**

@@ -71,6 +71,7 @@ import {
   isSubagentsTrayOpen,
   sparklineSvg,
   sparklineText,
+  statusOf,
 } from '../hooks/viewmodel'
 import type { Live, Snapshot, Subagent } from '../types'
 
@@ -232,7 +233,7 @@ test('draws the breakdown on every surface', async ($, on) => {
     })
     const drawn = JSON.stringify(await pane.drawn())
     expect(drawn).toContain('84.0k')
-    expect(drawn).toContain('83.0k left')
+    expect(drawn).toContain('116.0k left')
     expect(drawn).toContain('Conversation')
     expect(drawn).toContain('Skills')
     expect(drawn).not.toContain('(deferred) (deferred)')
@@ -258,13 +259,13 @@ test('draws the breakdown on every surface', async ($, on) => {
       expect(drawn).toContain('"minWidth":0')
       // the verdict, a meter over the whole window with the limit marked on it
       expect(drawn).toContain('Filling up')
-      // led by its share of the limit the advice is read from, not of the window
-      expect(drawn).toContain('["50%"]')
-      expect(drawn).toContain('[" of 167k"]')
+      // led by its share of the window, as the strip and /context count it
+      expect(drawn).toContain('["42%"]')
+      expect(drawn).toContain('[" of 200k"]')
       expect(drawn).toContain('"type":"Svg"')
       expect(drawn).toContain('42% of the 200.0k window in use, auto-compact marked at 167.0k')
       expect(drawn).toContain('84.0k used')
-      expect(drawn).toContain(' before the 167.0k auto-compact')
+      expect(drawn).toContain(' of the 200k window · auto-compact at 167k')
       // every part in a colour of its own, the same on its dot and its stretch of the meter
       expect(drawn).toContain('#3fa877')
       expect(drawn).toContain('#d9a521')
@@ -634,7 +635,7 @@ test('on a 1M window the bar is the whole window, the quality limit a mark on it
   expect(drawn).toContain(' 21%')
   expect(drawn).toContain('● Filling')
   expect(drawn).toContain('quality limit 400.0k')
-  expect(drawn).toContain('187.4k left')
+  expect(drawn).toContain('787.4k left')
   // every part the key names has a cell, small as it is on this scale
   for (const part of ['setup', 'conversation', 'turn']) expect(drawn).toContain(`["${part}"]`)
   expect(drawn).toContain('+4.7k')
@@ -652,11 +653,11 @@ test('on the page a 1M window fills the whole bar, the quality limit marked on i
     props: { title: 'Context', isFocused: false, bodyColumns: 40, placement: 'dock' } as never,
   })
   const drawn = JSON.stringify(await pane.drawn())
-  expect(drawn).toContain('["16%"]')
-  expect(drawn).toContain('[" of 400k"]')
+  expect(drawn).toContain('["6%"]')
+  expect(drawn).toContain('[" of 1M"]')
   // under it the room left first, then what the session has used
-  expect(drawn).toContain('["336.0k left"]')
-  expect(drawn).toContain('[" before the 400.0k quality limit"]')
+  expect(drawn).toContain('["936.0k left"]')
+  expect(drawn).toContain('[" of the 1M window · quality limit at 400k"]')
   expect(drawn).toContain('["64.0k used"]')
   expect(drawn).toContain('6% of the 1.0M window in use, quality limit marked at 400.0k')
   // the mark sits 40% of the way along, on the lens's bar and the page's
@@ -664,7 +665,7 @@ test('on the page a 1M window fills the whole bar, the quality limit marked on i
   expect(drawn).toContain('"flexGrow":336,"minWidth":0,"height":"100%","backgroundColor":"#80808033"}}')
   expect(drawn).toContain('{"type":"Box","props":{"width":0,"flexGrow":400,"minWidth":0}},{"type":"Box","props":{"flexShrink":0,"width":0.35')
   // past the limit the track a shade fainter, then the buffer at the end
-  expect(drawn).toContain('{"type":"Box","props":{"width":0,"flexGrow":33,"minWidth":0,"height":"100%","backgroundColor":"#5f6b7a"}}')
+  expect(drawn).toContain('{"type":"Box","props":{"width":0,"flexGrow":33,"minWidth":0.35,"height":"100%","backgroundColor":"#5f6b7a"}}')
   expect(drawn).toContain('"flexGrow":567,"minWidth":0,"height":"100%","backgroundColor":"#8080801a"')
   // a bar a line tall, its height the page's own, not a share of a drawing
   expect(drawn).toContain('"width":"100%","height":1,"overflow":"hidden"')
@@ -763,7 +764,7 @@ test('a 1M window warns at the quality budget, long before auto-compact', async 
   expect(drawn).toContain(' / 1.0M window')
   expect(drawn).toContain(' 45%')
   expect(drawn).toContain('quality limit 400.0k')
-  expect(drawn).toContain('50.0k over')
+  expect(drawn).toContain('550.0k left')
   expect(drawn).toContain('░')
   // the plan's limits are bars at the foot, blue while under half
   expect(drawn).toContain('["Plan "]')
@@ -790,7 +791,7 @@ test('a /compact from the chat redraws the pane without waiting for a reply', as
   await $.session.compact({ trigger: 'manual', messages: transcript })
   let drawn = JSON.stringify(await pane.drawn())
   expect(drawn).not.toContain('Time to compact')
-  expect(drawn).toContain('370.0k left')
+  expect(drawn).toContain('970.0k left')
 
   // once installed, the fill is unreported until the next response
   current.context = { ...big.context, tokens: undefined, percent: undefined }
@@ -1317,7 +1318,7 @@ test('off the terminal the strip shows the context and opens the pane on demand'
   expect(drawn).toContain('42%')
   // the scale gives the window, so the words keep the room left and of which
   // limit, parted from the meter by a faint rule
-  expect(drawn).toContain('["83.0k left of 167k"]')
+  expect(drawn).toContain('["116.0k left of 200k"]')
   expect(drawn).toContain('"key":"rule-room"')
   expect(drawn).toContain('"type":"Svg"')
   // the pane's meter, smaller: each part in its colour, the lens under the
@@ -1330,7 +1331,7 @@ test('off the terminal the strip shows the context and opens the pane on demand'
   expect(drawn).toContain('>Conversation</tspan>')
   expect(drawn).toContain('>Skills</tspan>')
   // the whole window, the room left in it named under the lens too
-  expect(drawn).toContain('42% of the 200.0k window in use, limit at 167.0k')
+  expect(drawn).toContain('42% of the 200.0k window in use, auto-compact at 167.0k')
   expect(drawn).toContain('>Free</tspan>')
   // Strip omits axis ticks (0 / 200k) to avoid clipping on narrow panes
   const figure = (text: string) => `{"type":"Box","props":{"flexShrink":0},"children":[{"type":"Text","props":{"dimColor":true},"children":["${text}"]}]}`
@@ -1371,7 +1372,7 @@ test('on the terminal the strip steps aside for the docked pane, and draws its b
   expect(drawn).toContain('┃')
   expect(drawn).toContain('"color":"subtle"},"children":["▒')
   expect(drawn).not.toContain('"type":"Svg"')
-  expect(drawn).toContain('84.0k of 167.0k · 83.0k left')
+  expect(drawn).toContain('84.0k of 200.0k · 116.0k left')
   // a quiet button, not the accent bracket
   expect(drawn).toContain('"label":"details","plain":true,"dimColor":true')
 
@@ -1401,7 +1402,7 @@ test('the strip bar moves with each step, its lens frame shown only under the po
   await step($, 0)
   await clock.settle()
   drawn = JSON.stringify(await band.drawn())
-  expect(drawn).toContain('82.4k left')
+  expect(drawn).toContain('115.4k left')
   expect(drawn.match(/"flexGrow":[\d.]+/g)?.join()).not.toBe(bar)
   expect(await svgOf()).toBe(before)
 
@@ -1508,14 +1509,14 @@ test('on a 400k auto-compact window the bar spans 400k, auto-compact marked, no 
   expect(drawn).toContain(' / 400.0k window')
   expect(drawn).toContain(' 95%')
   expect(drawn).toContain('auto-compact 367.0k')
-  expect(drawn).toContain('13.0k over')
+  expect(drawn).toContain('20.0k left')
   expect(drawn).not.toContain('quality limit')
   // the quality limit lies past auto-compact here: nothing to warn of
   expect(toasts.filter(t => t.includes('Context passed'))).toEqual([])
 
   const band = JSON.stringify(await (await strip($, 'desktop')).drawn())
-  expect(band).toContain('95% of the 400.0k window in use, limit at 367.0k')
-  expect(band).toContain('["13.0k over 367k"]')
+  expect(band).toContain('95% of the 400.0k window in use, auto-compact at 367.0k')
+  expect(band).toContain('["20.0k left of 400k"]')
   expect(band).not.toContain('quality')
 })
 
@@ -1586,7 +1587,7 @@ test('the buffer kept free past auto-compact is painted, named under the lens an
     ).drawn(),
   )
   // the last 33k of the 400k bar in the buffer's colour
-  expect(page).toContain('"flexGrow":82.5,"minWidth":0,"height":"100%","backgroundColor":"#5f6b7a"')
+  expect(page).toContain('"flexGrow":82.5,"minWidth":0.35,"height":"100%","backgroundColor":"#5f6b7a"')
   // the lens names it, and says what it is for
   expect(page).toContain('font-weight=\\"600\\">Autocompact buffer</tspan>')
   expect(page).toMatch(/kept free for compaction|· reserved/)
@@ -1599,6 +1600,94 @@ test('the buffer kept free past auto-compact is painted, named under the lens an
   expect(terminal).toContain('▒')
   expect(terminal).toContain('Buffer')
   expect(terminal).toContain('33.0k')
+})
+
+// autoCompactEnabled: false, as Claude Code 2.1.355 reports it: the model's own
+// 1M window, no threshold, and a 3k "Compact buffer" row
+const compactOff = (tokens: number): SessionUsage => ({
+  ...big,
+  context: {
+    tokens,
+    window: 1_000_000,
+    percent: Math.round(tokens / 10_000),
+    breakdown: usage.context.breakdown && {
+      ...usage.context.breakdown,
+      categories: [
+        { name: 'Skills', tokens: 9_700, color: 'warning', isDeferred: false, kind: 'used' as const },
+        { name: 'Messages', tokens: tokens - 9_700, color: 'claude', isDeferred: false, kind: 'used' as const },
+        { name: 'Free space', tokens: 997_000 - tokens, color: 'inactive', isDeferred: false, kind: 'free' as const },
+        { name: 'Compact buffer', tokens: 3_000, color: 'inactive', isDeferred: false, kind: 'buffer' as const },
+      ],
+      totalTokens: tokens,
+      maxTokens: 1_000_000,
+      rawMaxTokens: 1_000_000,
+      isAutoCompactEnabled: false,
+      autoCompactThreshold: undefined,
+    },
+  },
+})
+
+test('with auto-compact off on 1M the strip counts of 1M and still draws the buffer', async ($, on) => {
+  const current = compactOff(79_800)
+  const { clock } = engine(on, current)
+  await $.session.start({ ...START, surface: 'desktop' })
+  const band = await strip($, 'desktop')
+  await clock.settle()
+  let drawn = JSON.stringify(await band.drawn())
+  expect(drawn).toContain('["8%"]')
+  expect(drawn).toContain('["920.2k left of 1M"]')
+  expect(drawn).toContain('8% of the 1.0M window in use, quality limit at 400.0k')
+  // 3k of 1M is under a pixel: the buffer keeps a sliver of its own
+  expect(drawn).toContain('"flexGrow":3,"minWidth":0.35,"height":"100%","backgroundColor":"#5f6b7a"')
+  expect(drawn).toContain('>Compact buffer</tspan>')
+
+  const at = async (tokens: number) => {
+    current.context = compactOff(tokens).context
+    await $.session.measure({ context: current.context, rateLimits: big.rateLimits, cost: big.cost, changed: ['context'] })
+    await clock.settle()
+    return JSON.stringify(await band.drawn())
+  }
+  // past the quality limit there is room left: it asks to compact, not "Over"
+  drawn = await at(894_100)
+  expect(drawn).toContain('["89%"]')
+  expect(drawn).toContain('["105.9k left of 1M"]')
+  expect(drawn).toContain('["Time to compact"]')
+  expect(drawn).not.toContain('["Over"]')
+  expect(drawn).toContain('"label":"Compact","variant":"primary"')
+  // over only past the window itself
+  drawn = await at(1_010_000)
+  expect(drawn).toContain('["Over"]')
+  expect(drawn).toContain('["10.0k over 1M"]')
+})
+
+test('with auto-compact off nothing warns of an auto-compact', () => {
+  const off = viewSnapshot({ tokens: 180_000, compactAt: undefined })
+  expect(statusOf(off, 400_000, false).text).toBe('Time to compact')
+  expect(statusOf(viewSnapshot({ tokens: 160_000 }), 400_000, false).text).toBe('Near auto-compact')
+})
+
+test('with auto-compact off the pane names the buffer for /compact and says auto-compact is off', async ($, on) => {
+  engine(on, compactOff(79_800))
+  await $.session.start(START)
+  await $.command.run(run('on'))
+  const page = JSON.stringify(
+    await (
+      await $.ui.mount({
+        plugin: 'cc-side-context',
+        surface: 'desktop',
+        component: 'Pane',
+        requestId: PANE,
+        props: { title: 'Context', isFocused: false, bodyColumns: 40, placement: 'dock' } as never,
+      })
+    ).drawn(),
+  )
+  const terminal = JSON.stringify(await (await mount($)).drawn())
+  for (const drawn of [page, terminal]) {
+    expect(drawn).toContain('kept free for /compact')
+    expect(drawn).not.toContain('kept free for auto-compact')
+    expect(drawn).toContain('auto-compact off')
+    expect(drawn).toContain('920.2k left')
+  }
 })
 
 test('a compacted conversation forked or resumed counts its setup before its first reply', async ($, on) => {
@@ -1664,7 +1753,7 @@ test('on the desktop the strip refreshes after /compact even when usage stays st
   let drawn = JSON.stringify(await band.drawn())
   expect(drawn).toContain('Filling up')
   expect(drawn).toContain('46%')
-  expect(drawn).toContain('183.0k left of 367k')
+  expect(drawn).toContain('216.0k left of 400k')
 
   // While /compact from the chat runs, the strip shows Compacting…
   const compacting = $.session.compact({ trigger: 'manual', messages: transcript })
@@ -1678,7 +1767,7 @@ test('on the desktop the strip refreshes after /compact even when usage stays st
   expect(drawn).not.toContain('Compacting')
   expect(drawn).toContain('Healthy')
   expect(drawn).not.toContain('46%')
-  expect(drawn).not.toContain('183.0k left')
+  expect(drawn).not.toContain('216.0k left')
 
   // 500ms later remeasure runs while the engine still reports stale pre-compact tokens and apiUsage
   await clock.advance(600)
@@ -1700,7 +1789,7 @@ test('on the desktop the strip refreshes after /compact even when usage stays st
   await clock.settle()
   drawn = JSON.stringify(await band.drawn())
   expect(drawn).toContain('15%')
-  expect(drawn).toContain('307.0k left of 367k')
+  expect(drawn).toContain('340.0k left of 400k')
 })
 
 test('on the desktop classic.PostCompact and SessionStart(compact) refresh the strip even without session.compact', async ($, on) => {
@@ -1723,7 +1812,7 @@ test('on the desktop classic.PostCompact and SessionStart(compact) refresh the s
   const drawn = JSON.stringify(await band.drawn())
   expect(drawn).toContain('Healthy')
   expect(drawn).not.toContain('46%')
-  expect(drawn).not.toContain('183.0k left')
+  expect(drawn).not.toContain('216.0k left')
 })
 
 test('a model switch refreshes the window and clears the previous model cache countdown', async ($, on) => {
@@ -2183,7 +2272,7 @@ test('derivePaneView computes the shared terminal and desktop figures', () => {
   expect(terminal.guardTarget).toMatchObject({ tool: 'Read', key: '/repo/src/big.ts', label: 'src/big.ts' })
   expect(terminal.canGuard).toBe(true)
   expect(terminal.canResume).toBe(false)
-  expect(terminal.room).toBe(83_000)
+  expect(terminal.room).toBe(116_000)
   expect(terminal.windowShare).toBe(42)
   expect(terminal.percent).toBe(42)
   expect(terminal.cache).toEqual({ end: 1_300_000, left: 300_000, isCold: false })

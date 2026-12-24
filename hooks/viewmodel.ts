@@ -76,19 +76,27 @@ export const budgetOf = (snap: Pick<Snapshot, 'compactAt' | 'window'>, quality: 
   return quality > 0 ? Math.min(compact, quality) : compact
 }
 
-// The room Claude Code keeps free at the window's end, past auto-compact's
-// threshold, so the compaction itself has space to run
-export const bufferOf = (snap: Pick<Snapshot, 'compactAt' | 'window'>): number =>
-  snap.compactAt !== undefined && snap.compactAt > 0 && snap.compactAt < snap.window ? snap.window - snap.compactAt : 0
+// Whether the quality limit comes before the point Claude Code compacts at
+export const isQualityMark = (snap: Pick<Snapshot, 'compactAt' | 'window'>, budget: number): boolean => budget < (snap.compactAt ?? snap.window)
+
+// The room Claude Code keeps free at the window's end, so a compaction has
+// space to run: past auto-compact's threshold, or with auto-compact off the
+// smaller buffer /context still lists (3k)
+export const bufferOf = (snap: Pick<Snapshot, 'compactAt' | 'window' | 'rows'>): number => {
+  if (snap.compactAt !== undefined && snap.compactAt > 0) return Math.max(0, snap.window - snap.compactAt)
+  const listed = snap.rows.filter(r => r.kind === 'buffer').reduce((sum, r) => sum + r.tokens, 0)
+  return Math.min(listed, snap.window)
+}
 
 // The verdict the page's pane and the strip both lead with
 export const statusOf = (snap: Snapshot, quality: number, compacting: boolean): { color: Color; text: string; pressure: number } => {
   const budget = budgetOf(snap, quality)
-  const isQualityFirst = budget < (snap.compactAt ?? snap.window)
+  const isQualityFirst = isQualityMark(snap, budget)
   const pressure = budget > 0 ? snap.tokens / budget : 0
   if (compacting) return { color: 'claude', text: 'Compacting', pressure }
-  if (pressure >= 1) return { color: 'error', text: 'Over', pressure }
-  if (pressure >= 0.8) return { color: 'error', text: isQualityFirst ? 'Time to compact' : 'Near auto-compact', pressure }
+  // Over is the window's own word: past the quality limit there is still room
+  if (snap.tokens >= snap.window) return { color: 'error', text: 'Over', pressure }
+  if (pressure >= 0.8) return { color: 'error', text: isQualityFirst || snap.compactAt === undefined ? 'Time to compact' : 'Near auto-compact', pressure }
   if (pressure >= 0.5) return { color: 'warning', text: 'Filling up', pressure }
   return { color: 'success', text: 'Healthy', pressure }
 }
@@ -316,10 +324,10 @@ export const derivePromptHint = (input: {
   if (input.paneOpen) return null
   const { pressure } = statusOf(snap, input.quality, false)
   if (pressure >= 0.8) {
-    const pct = Math.round(pressure * 100)
+    const pct = Math.round((snap.tokens / Math.max(1, snap.window)) * 100)
     return {
       key: `compact:${pct}`,
-      tail: `Context ${pct}% of limit · /side-context compact`,
+      tail: `Context ${pct}% of ${fmt(snap.window)} · /side-context compact`,
       action: 'compact',
     }
   }
@@ -759,7 +767,6 @@ export type PaneView = {
   picker: Picker
   room: number
   windowShare: number
-  limitShare: number
   percent: number
   cache: { end: number | null; left: number; isCold: boolean }
   runway: Runway
@@ -775,7 +782,7 @@ export const derivePaneView = (d: PaneData, mode?: 'web' | 'terminal'): PaneView
   const isWeb = mode ? mode === 'web' : d.desktop === true || (d.surface !== undefined && d.surface !== 'terminal')
   const isExact = snap.detail === 'full'
   const budget = budgetOf(snap, d.quality)
-  const isQualityFirst = budget < (snap.compactAt ?? snap.window)
+  const isQualityFirst = isQualityMark(snap, budget)
   const limitLabel = isQualityFirst ? 'quality limit' : snap.compactAt !== undefined ? 'auto-compact' : 'window'
   const markLabel = isQualityFirst ? 'quality limit' : 'auto-compact'
   const hasMark = budget < snap.window
@@ -803,9 +810,10 @@ export const derivePaneView = (d: PaneData, mode?: 'web' | 'terminal'): PaneView
   const canResume = d.live.fresh === true
   const picker: Picker = canResume ? d.picker : ({ state: 'closed' } as Picker)
 
-  const room = budget - snap.tokens
+  // Room and share are the window's, as /context counts them; the limit is
+  // only a mark on the meter, named beside it
+  const room = snap.window - snap.tokens
   const windowShare = Math.round((snap.tokens / Math.max(1, snap.window)) * 100)
-  const limitShare = Math.round(pressure * 100)
   const percent = Math.round((snap.tokens / (snap.window || 1)) * 100)
 
   const end = d.cacheEnd
@@ -881,10 +889,9 @@ export const derivePaneView = (d: PaneData, mode?: 'web' | 'terminal'): PaneView
     picker,
     room,
     windowShare,
-    limitShare,
     percent,
     cache: { end, left, isCold },
-    runway: deriveRunway(d.live.history, budget, snap.tokens),
+    runway: deriveRunway(d.live.history, snap.compactAt ?? snap.window, snap.tokens),
     turnZeroAudit: deriveTurnZeroAudit(snap, d.live.fresh),
     subagents,
     nextStep,
